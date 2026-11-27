@@ -38,8 +38,8 @@
         "workflows": [
           {
             "path": ".github/workflows/review-gate.yml",
-            "repository_id": 0,
-            "sha": "<commit SHA of stroomworks/stroom-review to pin>"
+            "repository_id": 1474588686,
+            "sha": "20bf35dbb3680a4f07e89e5c52c89d0f7c5fb20e"
           }
         ]
       }
