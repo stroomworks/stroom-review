@@ -1,0 +1,16 @@
+{
+  "name": "staging-lifecycle",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {
+    "repository_name": { "include": ["stroom"], "exclude": [] },
+    "ref_name": { "include": ["refs/heads/staging/**"], "exclude": [] }
+  },
+  "bypass_actors": [
+    { "actor_id": 0, "actor_type": "Integration", "bypass_mode": "always" }
+  ],
+  "rules": [
+    { "type": "creation" },
+    { "type": "deletion" }
+  ]
+}

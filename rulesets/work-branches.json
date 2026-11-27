@@ -1,0 +1,13 @@
+{
+  "name": "work-branches",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {
+    "repository_name": { "include": ["stroom"], "exclude": [] },
+    "ref_name": { "include": ["refs/heads/work/**"], "exclude": [] }
+  },
+  "bypass_actors": [],
+  "rules": [
+    { "type": "required_signatures" }
+  ]
+}

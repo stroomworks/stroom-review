@@ -1,0 +1,18 @@
+{
+  "name": "mirror",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {
+    "repository_name": { "include": ["stroom"], "exclude": [] },
+    "ref_name": { "include": ["refs/heads/master", "refs/heads/[0-9]*.[0-9]*"], "exclude": [] }
+  },
+  "bypass_actors": [
+    { "actor_id": 0, "actor_type": "Integration", "bypass_mode": "always" }
+  ],
+  "rules": [
+    { "type": "creation" },
+    { "type": "update" },
+    { "type": "deletion" },
+    { "type": "non_fast_forward" }
+  ]
+}

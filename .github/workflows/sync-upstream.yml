@@ -1,0 +1,39 @@
+# Keep the fork's mirror branches (master and release branches) identical to
+# the upstream repository. Only the bot may update them (the "mirror" ruleset).
+#
+# Pin every action below to a full commit SHA before use.
+
+name: sync-upstream
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Bot token
+        id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.STROOMWORKS_BOT_APP_ID }}
+          private-key: ${{ secrets.STROOMWORKS_BOT_PRIVATE_KEY }}
+          owner: stroomworks
+          repositories: stroom
+
+      - name: Sync master and release branches
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          gh api --paginate repos/stroomworks/stroom/branches --jq '.[].name' \
+            | grep -E '^(master|[0-9]+\.[0-9]+)$' \
+            | while read -r branch; do
+                echo "Syncing $branch"
+                gh api -X POST repos/stroomworks/stroom/merge-upstream -f branch="$branch" \
+                  || echo "::warning::Could not sync $branch"
+              done

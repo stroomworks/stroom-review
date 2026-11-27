@@ -1,0 +1,172 @@
+# Review gate for PRs into staging/* branches of stroomworks/stroom.
+#
+# This is a REQUIRED WORKFLOW: it lives in stroomworks/stroom-review and is
+# attached to stroomworks/stroom by the "staging-protection" org ruleset,
+# pinned to a commit SHA. It never comes from the PR branch, so authors
+# cannot change the gate in the PR it is gating.
+#
+# Ruleset workflows run only on pull_request (opened, synchronize, reopened)
+# and merge_group. The final gatekeeper check therefore runs in the merge
+# queue, after approvals exist.
+#
+# Pin every action below to a full commit SHA before use.
+
+name: review-gate
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: review-gate-${{ github.event.pull_request.number || github.event.merge_group.head_ref }}
+  cancel-in-progress: true
+
+env:
+  REVIEW_REPO: stroomworks/stroom-review
+  UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO }}   # org variable: owner/name of the upstream repository
+  WORK_BOT: stroomworks-bot[bot]
+  # The commit of stroom-review this workflow file came from, so the prompt
+  # and script match the pinned workflow. Verify on first deployment that
+  # this resolves to the stroom-review SHA for ruleset workflows. If not,
+  # pin GATE_REF to an explicit SHA here.
+  GATE_REF: ${{ github.workflow_sha }}
+
+jobs:
+  # 1. Mechanical: known-vulnerable or disallowed dependencies.
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: moderate
+
+  # 2. Mechanical: Claude reviews the PR read-only and posts its report.
+  ai-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write   # signs the verdict so it cannot be forged
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+      EVENT_ACTION: ${{ github.event.action }}
+    steps:
+      - name: Check out PR head (read only, never built or run)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: src
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out gate (prompt, script, roster)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.REVIEW_REPO }}
+          ref: ${{ env.GATE_REF }}
+          path: gate
+          persist-credentials: false
+
+      - name: Gather inputs
+        run: |
+          mkdir -p review
+          gh pr view "$PR_NUMBER" --repo "$REPO" \
+            --json number,title,body,author,baseRefName,headRefOid,files,additions,deletions,commits,url \
+            > review/pr.json
+          git -C src diff --no-color "$BASE_SHA...$HEAD_SHA" > review/diff.patch
+          issue=$(sed -nE 's#^staging/gh-([0-9]+)-.*#\1#p' <<<"$BASE_REF")
+          if [ -n "$issue" ]; then
+            gh issue view "$issue" --repo "$UPSTREAM_REPO" --json number,title,body,url,comments \
+              > review/issue.json || echo '{}' > review/issue.json
+          else
+            echo '{}' > review/issue.json
+          fi
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code   # pin a version
+
+      - name: Run Claude review (read-only tools only)
+        working-directory: src
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          {
+            cat ../gate/review-checks-claude.md
+            printf '\n\n## Input locations\n\n'
+            printf -- '- PR metadata: %s\n' "$GITHUB_WORKSPACE/review/pr.json"
+            printf -- '- Diff: %s\n' "$GITHUB_WORKSPACE/review/diff.patch"
+            printf -- '- Upstream issue: %s\n' "$GITHUB_WORKSPACE/review/issue.json"
+            printf -- '- Source tree at PR head: the current working directory\n'
+          } > ../review/prompt.md
+          claude -p "$(cat ../review/prompt.md)" \
+            --model opus \
+            --output-format json \
+            --max-turns 200 \
+            --add-dir "$GITHUB_WORKSPACE/review" \
+            --allowedTools "Read,Grep,Glob" \
+            --disallowedTools "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch" \
+            > ../review/result.json
+
+      - name: Post report and request reviewers
+        env:
+          RESULT_FILE: ${{ github.workspace }}/review/result.json
+          ROSTER: ${{ github.workspace }}/gate/roster.json
+        run: python3 gate/scripts/gate.py post-verdict
+
+  # 3. Blocks the PR while blocking findings are unresolved. To apply a
+  #    gatekeeper override, add the label then "Re-run failed jobs". Only
+  #    this job re-runs, not the Claude review.
+  ai-verdict:
+    if: github.event_name == 'pull_request'
+    needs: ai-review
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.REVIEW_REPO }}
+          ref: ${{ env.GATE_REF }}
+          path: gate
+          persist-credentials: false
+      - run: pip install --quiet "pyjwt[crypto]"   # pin a version
+      - run: python3 gate/scripts/gate.py check-verdict
+
+  # 4. Final gate, in the merge queue: the gatekeeper (not a contributor) has
+  #    approved the exact head commit, the verdict is clean or overridden, and
+  #    Sensitive changes have a security approval.
+  final-gate:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.REVIEW_REPO }}
+          ref: ${{ env.GATE_REF }}
+          path: gate
+          persist-credentials: false
+      - run: pip install --quiet "pyjwt[crypto]"   # pin a version
+      - env:
+          ROSTER: ${{ github.workspace }}/gate/roster.json
+        run: python3 gate/scripts/gate.py final-gate
