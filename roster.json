@@ -1,4 +1,4 @@
 {
-  "gatekeepers": ["alice-example", "bob-example", "carol-example", "dave-example"],
-  "security_reviewers": ["carol-example", "erin-example"]
+  "gatekeepers": ["stroomworks7839", "stroomworks1876", "stroomworks4092", "stroomworks2065", "stroomworks8192"],
+  "security_reviewers": ["stroomworks7839", "stroomworks1876", "stroomworks4092"]
 }
