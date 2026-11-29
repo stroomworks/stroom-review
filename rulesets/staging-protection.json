@@ -41,7 +41,8 @@
             "repository_id": 1474588686,
             "sha": "20bf35dbb3680a4f07e89e5c52c89d0f7c5fb20e"
           }
-        ]
+        ],
+        "do_not_enforce_on_create": true
       }
     },
     {
