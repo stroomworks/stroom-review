@@ -44,16 +44,17 @@ jobs:
         with:
           fail-on-severity: moderate
 
-  # 2. Mechanical: Claude reviews the PR read-only and posts its report.
-  ai-review:
+  # 2. Plan the Claude review. A PR's first review covers every changed file,
+  #    split into parts of about 6,000 changed lines with one Claude run each.
+  #    Each later push reviews only the commits since the last verdict, and
+  #    re-checks the blockers that verdict left open.
+  ai-plan:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     permissions:
       contents: read
-      pull-requests: write
-      issues: write
-      id-token: write   # signs the verdict so it cannot be forged
+      pull-requests: read
+      issues: read
     env:
       GH_TOKEN: ${{ github.token }}
       GITHUB_TOKEN: ${{ github.token }}
@@ -62,7 +63,11 @@ jobs:
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       BASE_REF: ${{ github.event.pull_request.base.ref }}
-      EVENT_ACTION: ${{ github.event.action }}
+      SRC: ${{ github.workspace }}/src
+      REVIEW_DIR: ${{ github.workspace }}/review
+    outputs:
+      parts: ${{ steps.plan.outputs.parts }}
+      inputs: review-inputs-attempt${{ github.run_attempt }}
     steps:
       - name: Check out PR head (read only, never built or run)
         uses: actions/checkout@v4
@@ -86,7 +91,6 @@ jobs:
           gh pr view "$PR_NUMBER" --repo "$REPO" \
             --json number,title,body,author,baseRefName,headRefOid,files,additions,deletions,commits,url \
             > review/pr.json
-          git -C src diff --no-color "$BASE_SHA...$HEAD_SHA" > review/diff.patch
           issue=$(sed -nE 's#^staging/gh-([0-9]+)-.*#\1#p' <<<"$BASE_REF")
           if [ -n "$issue" ]; then
             gh issue view "$issue" --repo "$UPSTREAM_REPO" --json number,title,body,url,comments \
@@ -95,43 +99,150 @@ jobs:
             echo '{}' > review/issue.json
           fi
 
+      - run: pip install --quiet "pyjwt[crypto]"   # pin a version
+
+      - name: Choose a full review or a re-review, and split it into parts
+        id: plan
+        env:
+          ROSTER: ${{ github.workspace }}/gate/roster.json
+        run: python3 gate/scripts/gate.py plan
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: review-inputs-attempt${{ github.run_attempt }}
+          path: review/
+          retention-days: 30
+
+  # 3. One Claude run per part. Read-only tools, no helper agents, and no
+  #    token that can write to GitHub.
+  ai-review:
+    needs: ai-plan
+    name: ai-review (part ${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 3   # keeps a full review under the account's rate limit
+      matrix:
+        part: ${{ fromJSON(needs.ai-plan.outputs.parts) }}
+    steps:
+      - name: Check out PR head (read only, never built or run)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: src
+          persist-credentials: false
+
+      - name: Check out gate (prompt, script, roster)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.REVIEW_REPO }}
+          ref: ${{ env.GATE_REF }}
+          path: gate
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.ai-plan.outputs.inputs }}
+          path: review
+
       - name: Install Claude Code
         run: npm install -g @anthropic-ai/claude-code   # pin a version
 
-      - name: Run Claude review (read-only tools only)
+      - name: Run Claude review of this part (read-only tools only)
         working-directory: src
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          PART: ${{ matrix.part }}
         run: |
-          {
-            cat ../gate/review-checks-claude.md
-            printf '\n\n## Input locations\n\n'
-            printf -- '- PR metadata: %s\n' "$GITHUB_WORKSPACE/review/pr.json"
-            printf -- '- Diff: %s\n' "$GITHUB_WORKSPACE/review/diff.patch"
-            printf -- '- Upstream issue: %s\n' "$GITHUB_WORKSPACE/review/issue.json"
-            printf -- '- Source tree at PR head: the current working directory\n'
-          } > ../review/prompt.md
-          claude -p "$(cat ../review/prompt.md)" \
+          mkdir -p ../out
+          cat ../gate/review-checks-claude.md "../review/part-$PART.md" > ../out/prompt.md
+          claude -p "$(cat ../out/prompt.md)" \
             --model opus \
-            --output-format json \
+            --output-format stream-json --verbose \
             --max-turns 200 \
             --add-dir "$GITHUB_WORKSPACE/review" \
             --allowedTools "Read,Grep,Glob" \
-            --disallowedTools "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch" \
-            > ../review/result.json
+            --disallowedTools "Agent,Task,Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch" \
+            > ../out/stream.jsonl
+
+      # stream.jsonl holds every step of the review; its last "result" line is
+      # the same object --output-format json would have written.
+      - name: Show how the review ended
+        if: always()
+        run: |
+          touch out/stream.jsonl
+          grep '"type":"result"' out/stream.jsonl | tail -n 1 > out/result.json || true
+          [ -s out/result.json ] || echo '{}' > out/result.json
+          {
+            echo "### Claude review, part ${{ matrix.part }}"
+            jq -r '"- Ended: \(.subtype // "no result line")\n- Error: \(.is_error | tostring)\n- Steps: \(.num_turns // "?")\n- Cost (USD): \(.total_cost_usd // "?")"' out/result.json
+            jq -r 'select(.is_error == true) | "- Message: \(.result)"' out/result.json
+            echo '- Tool calls:'
+            jq -r 'select(.type == "assistant") | .message.content[]? | select(.type == "tool_use") | .name' out/stream.jsonl \
+              | sort | uniq -c | sed 's/^/    /'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the review output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-part-${{ matrix.part }}-attempt${{ github.run_attempt }}
+          path: out/
+          retention-days: 30
+
+  # 4. Combine the parts into one report and one signed verdict, and request
+  #    the gatekeeper if nothing is blocking.
+  ai-report:
+    needs: [ai-plan, ai-review]
+    if: ${{ !cancelled() && needs.ai-plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write   # signs the verdict so it cannot be forged
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+      EVENT_ACTION: ${{ github.event.action }}
+      REVIEW_DIR: ${{ github.workspace }}/review
+    steps:
+      - name: Check out gate (prompt, script, roster)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.REVIEW_REPO }}
+          ref: ${{ env.GATE_REF }}
+          path: gate
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.ai-plan.outputs.inputs }}
+          path: review
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-part-*
+          path: review/results
 
       - name: Post report and request reviewers
         env:
-          RESULT_FILE: ${{ github.workspace }}/review/result.json
           ROSTER: ${{ github.workspace }}/gate/roster.json
         run: python3 gate/scripts/gate.py post-verdict
 
-  # 3. Blocks the PR while blocking findings are unresolved. To apply a
+  # 5. Blocks the PR while blocking findings are unresolved. To apply a
   #    gatekeeper override, add the label then "Re-run failed jobs". Only
-  #    this job re-runs, not the Claude review.
+  #    this job re-runs, not the Claude review. The blockers it accepts stay
+  #    accepted in the re-reviews after later pushes.
   ai-verdict:
     if: github.event_name == 'pull_request'
-    needs: ai-review
+    needs: ai-report
     runs-on: ubuntu-latest
     env:
       GITHUB_TOKEN: ${{ github.token }}
@@ -149,7 +260,7 @@ jobs:
       - run: pip install --quiet "pyjwt[crypto]"   # pin a version
       - run: python3 gate/scripts/gate.py check-verdict
 
-  # 4. Final gate, in the merge queue: the gatekeeper (not a contributor) has
+  # 6. Final gate, in the merge queue: the gatekeeper (not a contributor) has
   #    approved the exact head commit, the verdict is clean or overridden, and
   #    Sensitive changes have a security approval.
   final-gate:
