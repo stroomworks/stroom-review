@@ -45,6 +45,7 @@ MAX_COMMENT = 60000
 PART_LINES = int(os.environ.get("PART_LINES", "6000"))
 MAX_PARTS = 10
 JSON_BLOCK = r"```json\s*(\{.*?\})\s*```"
+LETTERS = {"blocking": "B", "should-fix": "S", "question": "Q"}
 OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 GATE_WORKFLOW = f"{REVIEW_REPO}/.github/workflows/review-gate.yml@"
 
@@ -158,7 +159,9 @@ def authentic(verdict, token, repo):
 
 
 def verdicts(repo, number):
-    """Authentic verdicts on this PR, oldest first, as (verdict, created_at)."""
+    """Authentic verdicts on this PR, oldest first, as (verdict, time, comment
+    id). The time is when the comment was last edited, because each review
+    rewrites the same summary comment."""
     for c in get_all(f"repos/{repo}/issues/{number}/comments"):
         if c["user"]["login"] != ACTIONS_BOT or MARKER not in c["body"]:
             continue
@@ -171,13 +174,13 @@ def verdicts(repo, number):
         except (ValueError, KeyError, TypeError):
             continue
         if verdict.get("pr") == number and authentic(verdict, token, repo):
-            yield verdict, c["created_at"]
+            yield verdict, c["updated_at"], c["id"]
 
 
 def find_verdict(repo, number, sha):
     """Latest authentic verdict for this exact PR and head commit."""
     found = None
-    for verdict, at in verdicts(repo, number):
+    for verdict, at, _ in verdicts(repo, number):
         if verdict.get("sha") == sha:
             found = (verdict, at)
     return found
@@ -205,7 +208,11 @@ def remove_label(repo, number, label):
 
 
 def comment(repo, number, body):
-    api("POST", f"repos/{repo}/issues/{number}/comments", {"body": body})
+    return api("POST", f"repos/{repo}/issues/{number}/comments", {"body": body})[0]
+
+
+def edit_comment(repo, comment_id, body):
+    api("PATCH", f"repos/{repo}/issues/comments/{comment_id}", {"body": body})
 
 
 def fail(messages):
@@ -261,22 +268,25 @@ def split(files):
 
 
 def previous_review(repo, number, head, base_ref):
-    """The latest verdict on an earlier commit of this branch, with the
-    blockers still open and those the gatekeeper accepted. None means the
-    head needs a full review."""
+    """The latest verdict on an earlier commit of this branch, with every
+    finding so far and its status. Open blockers become accepted if the
+    gatekeeper overrode that verdict. None means the head needs a full review."""
     found = None
-    for verdict, at in verdicts(repo, number):
+    for verdict, at, _ in verdicts(repo, number):
         if verdict["sha"] != head and "findings" in verdict and is_ancestor(verdict["sha"], head):
             found = (verdict, at)
     if not found:
         return None
     verdict, at = found
-    accepted = set(verdict.get("accepted", []))
-    still_open = [f for f in verdict["findings"] if f["id"] not in accepted]
-    if still_open and override_valid(repo, number, gatekeeper_for(base_ref), at):
-        accepted |= {f["id"] for f in still_open}
-        still_open = []
-    return {"sha": verdict["sha"], "open": still_open, "accepted": sorted(accepted),
+    register = verdict.get("register") or [
+        {"id": f"B{k}", "label": "blocking", "check": f["check"], "title": f["title"],
+         "where": f["where"], "sha": verdict["sha"], "status": "open"}
+        for k, f in enumerate(verdict["findings"], 1)]
+    blockers = [f for f in register if f["label"] == "blocking" and f["status"] == "open"]
+    if blockers and override_valid(repo, number, gatekeeper_for(base_ref), at):
+        for f in blockers:
+            f["status"] = "accepted"
+    return {"sha": verdict["sha"], "register": register,
             "sensitive": verdict["sensitive"], "triggers": verdict.get("triggers", [])}
 
 
@@ -302,8 +312,9 @@ def run_section(i, n, part, prev, recheck, review, total_files):
         s += ["", "You own checks P1 and P4 for the whole PR: use pr.json, files.txt and the issue."
               if i == 1 else "Skip checks P1 and P4: part 1 covers them for the whole PR."]
     if recheck:
-        s += ["", "**Earlier blockers to re-check:**", ""]
-        s += [f"- `{f['id']}` · {f['check']} · {f['title']} · `{f['where']}`" for f in recheck]
+        s += ["", "**Earlier findings to re-check:**", ""]
+        s += [f"- `{f['id']}` · {f['label']} · {f['check']} · {f['title']} · `{f['where']}`"
+              for f in recheck]
     return "\n".join(s) + "\n"
 
 
@@ -322,9 +333,12 @@ def plan():
 
     part_of = {path: i for i, part in enumerate(parts, 1) for path, _ in part}
     recheck = {i: [] for i in range(1, len(parts) + 1)}
-    for f in prev["open"] if prev else []:
-        f["part"] = part_of.get(f["where"].split(":")[0], 1)
-        recheck[f["part"]].append(f)
+    for f in prev["register"] if prev else []:
+        path = f["where"].split(":")[0]
+        if f["status"] == "open" and (f["label"] == "blocking"
+                                      or (f["label"] == "should-fix" and path in part_of)):
+            f["part"] = part_of.get(path, 1)
+            recheck[f["part"]].append(f)
 
     for i, part in enumerate(parts, 1):
         paths = [p for p, _ in part]
@@ -417,10 +431,43 @@ def coverage(patch, stream):
     return share, sum(1 for o in opened.values() if not o), len(opened)
 
 
-def part_body(i, n, report):
+def label_of(f):
+    label = str(f.get("label", "")).lower().replace("_", "-").replace(" ", "-")
+    return label if label in LETTERS else None
+
+
+def part_body(i, n, report, ids, counts):
+    """Part i's report, folded, with its own finding numbers replaced by the
+    PR-wide ones."""
     text = re.sub(JSON_BLOCK, "", report, flags=re.S).strip()
-    text = re.sub(r"^### ", "#### ", text, flags=re.M)
-    return re.sub(r"^## Automated review", f"### Part {i} of {n}", text, count=1, flags=re.M)
+    text = re.sub(r"^#{2,3} ", "#### ", text, flags=re.M)
+    text = re.sub(r"\[(F-\d+)\]", lambda m: f"[{ids.get(m.group(1), m.group(1))}]", text)
+    return f"<details><summary>Part {i} of {n}: {counts}</summary>\n\n{text}\n\n</details>"
+
+
+def counts_text(found):
+    n = {label: sum(1 for f in found if f["label"] == label) for label in LETTERS}
+    return f"{n['blocking']} blocking, {n['should-fix']} should fix, {questions(n['question'])}"
+
+
+def questions(k):
+    return f"{k} question" + ("" if k == 1 else "s")
+
+
+def findings_table(repo, rows):
+    out = ["| ID | Status | Check | Finding | Where | Report |", "| --- | --- | --- | --- | --- | --- |"]
+    for f in rows:
+        title = f["title"].replace("|", "\\|")
+        status = {"open": "open", "accepted": "accepted by the gatekeeper",
+                  "fixed": f"fixed in `{f.get('fixed_in', '')[:7]}`"}[f["status"]]
+        if f["status"] != "open":
+            title = f"~~{title}~~"
+        path, _, line = f["where"].partition(":")
+        url = f"https://github.com/{repo}/blob/{f['sha']}/{path}" + (f"#L{line}" if line.isdigit() else "")
+        where = f"[`{path.rsplit('/', 1)[-1]}{':' + line if line else ''}`]({url})" if path else ""
+        report = f"[`{f['sha'][:7]}`]({f['link']})" if f.get("link") else f"`{f['sha'][:7]}`"
+        out.append(f"| **{f['id']}** | {status} | {f['check']} | {title} | {where} | {report} |")
+    return out
 
 
 def post_verdict():
@@ -439,28 +486,62 @@ def post_verdict():
                               "failed parts run again.")
         fail([f"No valid verdict from part {', '.join(missing)} of {n}"])
 
-    found = []
+    register = prev["register"] if prev else []
+    for f in register:
+        part = f.pop("part", None)
+        if part and f["status"] == "open" and (results[part][1].get("previous") or {}).get(f["id"]) == "fixed":
+            f["status"], f["fixed_in"] = "fixed", sha
+    earlier = [(v, cid) for v, _, cid in verdicts(repo, number) if "register" in v]
+    used = register + [f for v, _ in earlier for f in v["register"]]
+    last = {letter: max([int(f["id"][1:]) for f in used if f["id"][0] == letter]
+                        + [v.get("last", {}).get(letter, 0) for v, _ in earlier], default=0)
+            for letter in LETTERS.values()}
+
     sensitive = bool(prev and prev["sensitive"])
     triggers = list(prev["triggers"]) if prev else []
+    found, ids = {}, {}
     for i, (_, v, _) in results.items():
-        listed = [b for b in v.get("blockers") or [] if isinstance(b, dict)]
-        listed += [{}] * (int(v.get("blocking", 0)) - len(listed))
-        for k, b in enumerate(listed, 1):
-            found.append({"id": f"{sha[:7]}-{i}-{b.get('ref') or f'F-{k}'}", "check": str(b.get("check", "")),
-                          "title": str(b.get("title") or "not listed; see the report"),
-                          "where": str(b.get("where", ""))})
+        listed = [f for f in v.get("findings") or [] if isinstance(f, dict) and label_of(f)]
+        listed += [{"label": "blocking"}] * (int(v.get("blocking", 0))
+                                             - sum(1 for f in listed if label_of(f) == "blocking"))
+        found[i], ids[i] = [], {}
+        for f in listed:
+            letter = LETTERS[label_of(f)]
+            last[letter] += 1
+            new = {"id": f"{letter}{last[letter]}", "label": label_of(f), "check": str(f.get("check", "")),
+                   "title": str(f.get("title") or "not listed; see the report"),
+                   "where": str(f.get("where", "")), "sha": sha, "status": "open"}
+            if f.get("ref"):
+                ids[i][str(f["ref"])] = new["id"]
+            found[i].append(new)
         sensitive |= bool(v.get("sensitive"))
         triggers += [t for t in v.get("sensitive_triggers", []) if t not in triggers]
 
-    still_open, fixed = [], []
-    for f in prev["open"] if prev else []:
-        status = results[f["part"]][1].get("previous", {}).get(f["id"])
-        (fixed if status == "fixed" else still_open).append(
-            {k: f[k] for k in ("id", "check", "title", "where")})
-    open_ = still_open + found
-    accepted = prev["accepted"] if prev else []
-    verdict = {"pr": number, "sha": sha, "blocking": len(open_), "sensitive": sensitive,
-               "triggers": triggers, "findings": open_, "accepted": accepted}
+    reports, chunk = [], []
+    for i, (report, _, _) in results.items():
+        text = part_body(i, n, report, ids[i], counts_text(found[i]))
+        if chunk and len("\n\n".join(chunk + [text])) > MAX_COMMENT:
+            reports.append(chunk)
+            chunk = []
+        chunk.append(text)
+    reports.append(chunk)
+    part_link = {}
+    for k, texts in enumerate(reports, 1):
+        head = f"### Automated review of `{sha[:7]}`: full reports" + (f" ({k} of {len(reports)})"
+                                                                     if len(reports) > 1 else "")
+        link = comment(repo, number, "\n\n".join([head] + texts)[:MAX_COMMENT])["html_url"]
+        part_link.update({int(re.search(r"Part (\d+) of", t).group(1)): link for t in texts})
+    for i, new in found.items():
+        for f in new:
+            f["link"] = part_link[i]
+        register += new
+
+    blockers = [f for f in register if f["label"] == "blocking" and f["status"] == "open"]
+    verdict = {"pr": number, "sha": sha, "blocking": len(blockers), "sensitive": sensitive,
+               "triggers": triggers,
+               "findings": [{k: f[k] for k in ("id", "check", "title", "where")} for f in blockers],
+               "accepted": [f["id"] for f in register if f["status"] == "accepted"],
+               "register": register, "last": last}
 
     pr = get(f"repos/{repo}/pulls/{number}")
     labels = {l["name"] for l in pr["labels"]}
@@ -470,33 +551,39 @@ def post_verdict():
         remove_label(repo, number, IN_REVIEW_LABEL)
         remove_label(repo, number, OVERRIDE_LABEL)
 
-    summary = ["## Automated review", "",
-               f"_Re-review of the commits since `{prev['sha'][:7]}`, in {n} part(s)._" if prev
-               else f"_Full review in {n} part(s)._", "",
-               f"**Blocking findings open:** {len(open_)}"]
-    summary += [f"- `{f['id']}` · {f['check']} · {f['title']} · `{f['where']}`" for f in open_]
-    if fixed:
-        summary += ["", "**Fixed since the last review:** " + ", ".join(f"`{f['id']}`" for f in fixed)]
-    if accepted:
-        summary += ["", "**Accepted by the gatekeeper:** " + ", ".join(f"`{a}`" for a in accepted)]
-    summary += ["", "**How much each part read:** the share of its changed lines it opened, "
-                    "in the diff or the source file."]
-    for i, (_, _, out) in results.items():
+    still = {label: sum(1 for f in register if f["label"] == label and f["status"] == "open")
+             for label in LETTERS}
+    run = (f"a re-review of the commits since `{prev['sha'][:7]}`" if prev else "a full review") \
+        + f" of `{sha[:7]}` in {n} part(s)"
+    summary = [f"## Automated review: {still['blocking']} blocking · {still['should-fix']} should fix "
+               f"· {questions(still['question'])}", "",
+               f"_This comment is updated by every review. The last was {run}; its "
+               f"[full reports]({part_link[1]})._"]
+    headings = {"blocking": "Blocking", "should-fix": "Should fix", "question": "Questions for the gatekeeper"}
+    for label, heading in headings.items():
+        rows = sorted((f for f in register if f["label"] == label),
+                      key=lambda f: (f["status"] != "open", int(f["id"][1:])))
+        if rows:
+            summary += ["", f"### {heading}", ""] + findings_table(repo, rows)
+    summary += ["", "<details><summary>How much each part of the last review read</summary>", "",
+                "The share of its changed lines each part opened, in the diff or the source file.", ""]
+    for i, (_, v, out) in results.items():
         stream = out / "stream.jsonl"
         if not stream.exists():
             text = "unknown, no record of its steps"
         else:
             c = coverage(review / f"part-{i}.patch", stream)
             text = "no changed lines" if c is None else f"{c[0]:.0%}, {c[2] - c[1]} of {c[2]} files opened"
-        summary.append(f"- Part {i}: {text}")
-    parts = [part_body(i, n, report) for i, (report, _, _) in results.items()]
-    body = "\n".join(summary) + "\n\n" + "\n\n".join(parts)
-    if len(body) > MAX_COMMENT:
-        for text in parts:
-            comment(repo, number, text[:MAX_COMMENT])
-        body = "\n".join(summary) + "\n\nThe report for each part is in the comments above."
+        skipped = ", ".join(str(s) for s in v.get("not_assessed") or [])
+        summary.append(f"- Part {i}: {text}" + (f". Not assessed: {skipped}" if skipped else ""))
+    summary += ["", "</details>"]
+
     signed = {"verdict": verdict, "token": oidc_token(audience(verdict))}
-    comment(repo, number, f"{body}\n\n_Reviewed commit `{sha[:7]}`._\n{MARKER}{json.dumps(signed)} -->")
+    body = "\n".join(summary) + f"\n\n_Reviewed commit `{sha[:7]}`._\n{MARKER}{json.dumps(signed)} -->"
+    if earlier:
+        edit_comment(repo, earlier[-1][1], body)
+    else:
+        comment(repo, number, body)
 
     if verdict["sensitive"]:
         add_labels(repo, number, [SENSITIVE_LABEL])
