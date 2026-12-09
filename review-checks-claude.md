@@ -119,10 +119,11 @@ When **This run** says it is a re-review, the files and the diff are only
 what changed since the last reviewed commit. The rest of the PR has already
 been reviewed, or listed as not assessed for the gatekeeper. So:
 
-1. **Re-check each earlier blocker** listed in **This run**. It is `fixed`
-   only if the code it cites, or the path that reached it, no longer allows
-   the failure scenario. A change elsewhere can fix it, such as a new check in
-   a caller, so look before deciding. Otherwise it is `open`. Record each one
+1. **Re-check each earlier finding** listed in **This run**: blockers, and
+   should-fix items in the files that changed. It is `fixed` only if the code
+   it cites, or the path that reached it, no longer allows the failure
+   scenario. A change elsewhere can fix it, such as a new check in a caller,
+   so look before deciding. Otherwise it is `open`. Record each one by its ID
    in `previous` in the verdict, and do not report it again as a finding.
 2. **Review the new changes** with the method and checks above, including P1
    and P4 for the new commits. Report only problems these changes introduce,
@@ -252,10 +253,12 @@ malformed block fails the gate. Do this even when the review is incomplete.
 
 In the verdict:
 
-- `blocking` counts the new blocking findings in this report, and
-  `blockers` lists each one, with `ref` matching its `[F-n]` in the report
-  and `where` as `path:line`. Earlier blockers are not counted here.
-- `previous` gives `fixed` or `open` for each earlier blocker listed in
+- `findings` lists every new blocking, should-fix and question finding in
+  this report, but not nits. `ref` matches its `[F-n]` in the report, and
+  `where` is `path:line`, where the line is in the source file at the PR
+  head, not in the patch. Earlier findings are not listed again.
+- `blocking` counts the new blocking findings.
+- `previous` gives `fixed` or `open` for each earlier finding listed in
   **This run**. Leave it empty when there are none.
 
 ~~~~markdown
@@ -282,6 +285,6 @@ In the verdict:
 - <What a human should verify that you could not, and where to look first>
 
 ```json
-{"blocking": <int>, "should_fix": <int>, "questions": <int>, "sensitive": <true|false>, "sensitive_triggers": ["<short>", ...], "not_assessed": ["<check ID>", ...], "blockers": [{"ref": "F-1", "check": "<check ID>", "title": "<title>", "where": "<path>:<line>"}, ...], "previous": {"<earlier blocker id>": "fixed|open", ...}}
+{"blocking": <int>, "should_fix": <int>, "questions": <int>, "sensitive": <true|false>, "sensitive_triggers": ["<short>", ...], "not_assessed": ["<check ID>", ...], "findings": [{"ref": "F-1", "label": "blocking|should-fix|question", "check": "<check ID>", "title": "<title>", "where": "<path>:<line>"}, ...], "previous": {"<earlier finding id>": "fixed|open", ...}}
 ```
 ~~~~

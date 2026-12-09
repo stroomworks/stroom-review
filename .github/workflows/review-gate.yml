@@ -193,7 +193,8 @@ jobs:
           path: out/
           retention-days: 30
 
-  # 4. Combine the parts into one report and one signed verdict, and request
+  # 4. Combine the parts: post their full reports, update the one summary
+  #    comment that lists every finding with the signed verdict, and request
   #    the gatekeeper if nothing is blocking.
   ai-report:
     needs: [ai-plan, ai-review]
