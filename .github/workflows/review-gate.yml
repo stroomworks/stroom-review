@@ -37,7 +37,7 @@ env:
 jobs:
   # 1. Mechanical: known-vulnerable or disallowed dependencies.
   dependency-review:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.repository != 'stroomworks/stroom-review'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/dependency-review-action@v4
@@ -49,7 +49,8 @@ jobs:
   #    Each later push reviews only the commits since the last verdict, and
   #    re-checks the blockers that verdict left open.
   ai-plan:
-    if: github.event_name == 'pull_request'
+    # This file is also an ordinary workflow here, where there is nothing to gate.
+    if: github.event_name == 'pull_request' && github.repository != 'stroomworks/stroom-review'
     runs-on: ubuntu-latest
     permissions:
       contents: read
