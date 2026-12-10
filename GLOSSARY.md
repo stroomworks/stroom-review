@@ -13,7 +13,7 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 | **stroom-review** | This repo. It holds the gate's workflows, script, roster, rulesets and review prompt. |
 | **Mirror branches** | `master` and the release branches (e.g. `7.13`) in the fork. `sync-upstream` keeps them identical to upstream every day, and only the bot may change them. |
 | **Staging branch** | `staging/gh-<issue>-<slug>`, one per piece of work, created from a mirror branch. Work PRs merge into it, and when the work is finished the gatekeeper opens the PR from it to upstream. |
-| **Work branch** | `work/<author>/...`, where an author's commits go. Commits there must be signed. |
+| **Work branch** | Any branch an author works on and opens a PR from into a staging branch. There's no naming rule, and commits don't need to be signed. |
 | **Target** | The upstream branch a piece of work is aimed at: `master` or a release branch. |
 | **Slug** | The short name in the staging branch name, e.g. `quarantine-store`. |
 
@@ -107,5 +107,4 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 | **mirror** | Locks the mirror branches against creation, update, deletion and force-push. |
 | **staging-lifecycle** | Only the bot can create or delete `staging/**` branches. |
 | **staging-protection** | Merges into `staging/**` need a PR with 1 approval. New pushes dismiss earlier approvals, and the last push must be approved. All review threads must be resolved and only squash merges are allowed. It also requires the merge queue, the pinned review-gate workflow and CodeQL. |
-| **work-branches** | Commits on `work/**` must be signed. |
 | **stroom-review-main** | Changes to this repo need 2 approvals, including a code-owner review. |

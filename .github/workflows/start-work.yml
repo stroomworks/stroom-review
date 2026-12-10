@@ -87,7 +87,7 @@ jobs:
           | Author | @$AUTHOR |
           | Gatekeeper | @$GATEKEEPER (assignee; reassign if needed, never to a contributor) |
 
-          Open work PRs from \`work/$AUTHOR/...\` branches into \`$BRANCH\`.
+          Open work PRs into \`$BRANCH\` from any branch.
           When the work is complete and every follow-up below is done or struck
           through with a reason, the gatekeeper opens the PR from \`$BRANCH\` to
           \`$UPSTREAM:$TARGET\`.
