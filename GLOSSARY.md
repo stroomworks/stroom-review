@@ -38,7 +38,7 @@ workflows, `scripts/gate.py`, the rulesets and
 | **Plan** | Gate step 2: decides between a full review and a re-review, and splits the files into parts. |
 | **Full review** | A PR's first review, covering every changed file. |
 | **Re-review** | A review after a later push. It covers only the author's changes since the last verdict and re-checks the findings that verdict left open. Upstream changes brought in by merging or rebasing onto staging are left out, because the gate compares the head with the last reviewed commit carried onto the current base. If that commit no longer applies cleanly, the gate reviews everything again but keeps the earlier findings. |
-| **Part** | A chunk of about 6,000 changed lines (at most 10 parts per review), each reviewed in its own Claude run. |
+| **Part** | A chunk of about 3,000 changed lines, each reviewed in its own Claude run, 3 at a time. Parts stay that size however large the PR is, so each can be read in full. A review that would need more than 100 parts stops, in case the PR is against the wrong base, unless the PR has the `ai-review:large` label. |
 | **Post verdict / report** | Gate step 4: combines the parts, posts the full reports and updates the summary comment. It also sets the `sensitive` and `in-review` labels. |
 | **Check verdict** | Gate step 5: fails while blocking findings are unresolved and not overridden. Together with one approval, this is all a PR needs to merge. |
 
@@ -91,6 +91,7 @@ workflows, `scripts/gate.py`, the rulesets and
 | `sensitive:ai` | Sending data to an AI/LLM service, or acting on its output. |
 | `sensitive:dependencies` | Dependencies, build scripts, `verification-metadata.xml`. |
 | `sensitive:ci` | CI workflows under `.github/`, or repository configuration. |
+| `ai-review:large` | Lets a review run when it needs more than 100 parts. Add it only after checking the PR's base branch is right, then re-run the failed `ai-plan` job. |
 | `ai-review:accepted` | An override of the blocking findings, by someone who hasn't contributed to the PR. |
 
 ## Rulesets

@@ -43,7 +43,9 @@ jobs:
           fail-on-severity: moderate
 
   # 2. Plan the Claude review. A PR's first review covers every changed file,
-  #    split into parts of about 6,000 changed lines with one Claude run each.
+  #    split into parts of about 3,000 changed lines with one Claude run each.
+  #    Above 100 parts it stops unless the PR has the ai-review:large label,
+  #    in case the PR is against the wrong base.
   #    Each later push reviews only the author's changes since the last
   #    verdict, leaving out anything that came from the base branch by a merge
   #    or rebase, and re-checks the blockers that verdict left open. If the

@@ -58,8 +58,14 @@ SENSITIVE_CATEGORIES = {
 }
 SENSITIVE_COLOR = "d93f0b"
 MAX_COMMENT = 60000
-PART_LINES = int(os.environ.get("PART_LINES", "6000"))
-MAX_PARTS = 10
+# Each part is one Claude run with a fixed step budget, so parts stay small
+# enough to read in full however large the PR is. Above PART_GUARD parts the
+# review only runs with LARGE_LABEL, which catches a PR against the wrong base
+# before it costs anything. MATRIX_LIMIT is GitHub's limit on jobs in a matrix.
+PART_LINES = int(os.environ.get("PART_LINES", "3000"))
+PART_GUARD = int(os.environ.get("PART_GUARD", "100"))
+MATRIX_LIMIT = 256
+LARGE_LABEL = "ai-review:large"
 JSON_BLOCK = r"```json\s*(\{.*?\})\s*```"
 LETTERS = {"blocking": "B", "should-fix": "S", "question": "Q"}
 OIDC_ISSUER = "https://token.actions.githubusercontent.com"
@@ -285,8 +291,7 @@ def changed(*rng):
 def split(files):
     """Files in path order, cut into parts of about PART_LINES changed lines,
     keeping each top-level directory in one part where it fits."""
-    total = sum(n for _, n in files)
-    cap = max(PART_LINES, -(-total // MAX_PARTS))
+    cap = PART_LINES
     groups = {}
     for path, n in files:
         groups.setdefault(path.split("/")[0], []).append((path, n))
@@ -366,6 +371,21 @@ def run_section(i, n, part, prev, full, recheck, review, total_files):
 
 # --- Subcommands -------------------------------------------------------------
 
+def size_check(repo, number, parts):
+    """Stop before reviewing a PR too large to be what its author meant, unless
+    someone has labelled it as intended."""
+    lines = sum(n for part in parts for _, n in part)
+    if len(parts) > MATRIX_LIMIT:
+        fail([f"This review would need {len(parts)} parts of about {PART_LINES} changed lines "
+              f"({lines} lines), more than the {MATRIX_LIMIT} jobs a workflow can run. "
+              "Check the PR's base branch, or split the PR."])
+    labels = {l["name"] for l in get(f"repos/{repo}/issues/{number}")["labels"]}
+    if len(parts) > PART_GUARD and LARGE_LABEL not in labels:
+        fail([f"This review would need {len(parts)} parts ({lines} changed lines), more than "
+              f"{PART_GUARD}. Check that the PR's base branch is right. If the size is intended, "
+              f"add the '{LARGE_LABEL}' label and use \"Re-run failed jobs\"."])
+
+
 def plan():
     repo, number = os.environ["REPO"], int(os.environ["PR_NUMBER"])
     head, base = os.environ["HEAD_SHA"], os.environ["BASE_SHA"]
@@ -377,6 +397,7 @@ def plan():
     rng = [f"{base}...{head}"] if full else [old, head]
     all_files = changed(f"{base}...{head}")
     parts = split(changed(*rng))
+    size_check(repo, number, parts)
     (review / "files.txt").write_text("".join(f"{p}\t{n}\n" for p, n in all_files))
 
     part_of = {path: i for i, part in enumerate(parts, 1) for path, _ in part}
