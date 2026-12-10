@@ -3,15 +3,17 @@
 
 Subcommands:
   plan           Before the Claude review: choose a full review or a review of
-                 the commits since the last verdict, and split the files into
+                 the changes since the last verdict, and split the files into
                  parts, one Claude run each.
   post-verdict   After the Claude review: combine the parts, post the report,
-                 label the PR and request the gatekeeper if there are no
-                 blocking findings.
+                 and label the PR ('in-review' if there are no blocking
+                 findings).
   check-verdict  Fail unless the Claude verdict for the head commit has no
-                 blocking findings, or the gatekeeper has overridden it.
-  final-gate     Run in the merge queue: every condition for merging.
-  pick-gatekeeper  Used by start-work: choose the next gatekeeper.
+                 blocking findings, or someone who is not a contributor has
+                 overridden them.
+
+Merging also needs one approval, which GitHub enforces itself: from anyone
+with write access other than the author or the last pusher.
 
 Uses GITHUB_TOKEN from the environment. Verdict verification needs PyJWT
 with crypto support (pip install "pyjwt[crypto]").
@@ -22,6 +24,7 @@ audience is the hash of the verdict. Only verdicts whose token was issued to
 the pinned review-gate workflow in stroom-review are accepted.
 """
 import hashlib
+import html
 import json
 import os
 import re
@@ -32,15 +35,28 @@ from pathlib import Path
 
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 REVIEW_REPO = os.environ.get("REVIEW_REPO", "stroomworks/stroom-review")
-WORK_BOT = os.environ.get("WORK_BOT", "stroomworks-bot[bot]")
 ACTIONS_BOT = "github-actions[bot]"
-ROSTER = Path(os.environ.get("ROSTER", Path(__file__).resolve().parent.parent / "roster.json"))
 
 MARKER = "<!-- review-gate:verdict "
 OVERRIDE_LABEL = "ai-review:accepted"
 IN_REVIEW_LABEL = "in-review"
 SENSITIVE_LABEL = "sensitive"
-WORK_ITEM_LABEL = "work-item"
+# Each sensitive category gets its own label, sensitive:<id>. The prompt's
+# "Sensitive triggers" table lists the same IDs.
+SENSITIVE_CATEGORIES = {
+    "auth": "Authentication, sessions, tokens, permissions or the security context",
+    "endpoint": "REST resources or a new externally reachable endpoint",
+    "data-change": "Deleting, purging, reprocessing, bulk-updating or migrating data, retention",
+    "query": "Query construction: SQL, search expressions, dashboard queries",
+    "untrusted-input": "Parsing untrusted input: XML, XSLT, JSON, user regex, uploads, import/export",
+    "system": "File-system paths, process execution, outbound HTTP",
+    "crypto": "Cryptography or secrets",
+    "serialisation": "Serialisation or deserialisation",
+    "ai": "Sending data to an AI/LLM service or acting on its output",
+    "dependencies": "Dependencies, build scripts, verification-metadata.xml",
+    "ci": "CI workflows or repository configuration",
+}
+SENSITIVE_COLOR = "d93f0b"
 MAX_COMMENT = 60000
 PART_LINES = int(os.environ.get("PART_LINES", "6000"))
 MAX_PARTS = 10
@@ -87,43 +103,31 @@ def get_all(path):
 
 # --- Shared lookups ----------------------------------------------------------
 
-def roster():
-    return json.loads(ROSTER.read_text())
-
-
-def work_item(base_ref):
-    """The tracking issue created by start-work for this staging branch."""
-    for issue in get_all(f"repos/{REVIEW_REPO}/issues?labels={WORK_ITEM_LABEL}&state=open"):
-        if (issue["title"] == base_ref and issue["user"]["login"] == WORK_BOT
-                and "pull_request" not in issue):
-            return issue
-    return None
-
-
-def gatekeeper_for(base_ref):
-    issue = work_item(base_ref)
-    if not issue or not issue["assignees"]:
-        return None
-    return issue["assignees"][0]["login"]
+def pr_commits(repo, number, pr):
+    """Every commit in the PR. The pull request commits API stops at 250, so
+    page through the compare API instead, which has no such limit. A PR from
+    another repository falls back to the capped list."""
+    if pr["head"]["repo"] and pr["head"]["repo"]["full_name"] != repo:
+        return get_all(f"repos/{repo}/pulls/{number}/commits")
+    rng = f"{pr['base']['sha']}...{pr['head']['sha']}"
+    commits, page = [], 1
+    while True:
+        result = get(f"repos/{repo}/compare/{rng}?per_page=100&page={page}")
+        commits += result["commits"]
+        if not result["commits"] or len(commits) >= result["total_commits"]:
+            return commits
+        page += 1
 
 
 def contributors(repo, number, pr):
     """Everyone who opened, authored or committed any part of the PR."""
     people = {pr["user"]["login"]}
-    for c in get_all(f"repos/{repo}/pulls/{number}/commits"):
+    for c in pr_commits(repo, number, pr):
         if c.get("author"):
             people.add(c["author"]["login"])
         if c.get("committer") and c["committer"]["login"] != "web-flow":
             people.add(c["committer"]["login"])
     return people
-
-
-def approvers_on(repo, number, sha):
-    latest = {}
-    for r in get_all(f"repos/{repo}/pulls/{number}/reviews"):
-        if r["state"] != "COMMENTED":
-            latest[r["user"]["login"]] = r
-    return {u for u, r in latest.items() if r["state"] == "APPROVED" and r["commit_id"] == sha}
 
 
 def audience(verdict):
@@ -186,18 +190,32 @@ def find_verdict(repo, number, sha):
     return found
 
 
-def override_valid(repo, number, gatekeeper, after):
-    """Override label present and last added by the gatekeeper after the verdict."""
+def override_valid(repo, number, after):
+    """Override label present, and last added after the verdict by someone
+    who did not contribute to the PR. Adding a label already needs triage
+    access or more."""
     labels = {l["name"] for l in get(f"repos/{repo}/issues/{number}")["labels"]}
     if OVERRIDE_LABEL not in labels:
         return False
     adds = [e for e in get_all(f"repos/{repo}/issues/{number}/events")
             if e["event"] == "labeled" and e["label"]["name"] == OVERRIDE_LABEL]
-    return bool(adds) and adds[-1]["actor"]["login"] == gatekeeper and adds[-1]["created_at"] > after
+    if not adds or adds[-1]["created_at"] <= after:
+        return False
+    who = contributors(repo, number, get(f"repos/{repo}/pulls/{number}"))
+    return adds[-1]["actor"]["login"] not in who
 
 
 def add_labels(repo, number, labels):
     api("POST", f"repos/{repo}/issues/{number}/labels", {"labels": labels})
+
+
+def ensure_label(repo, name, description):
+    """Create the label with a description if the repository lacks it."""
+    try:
+        api("POST", f"repos/{repo}/labels", {"name": name, "color": SENSITIVE_COLOR,
+                                              "description": description[:100]})
+    except Exception:
+        pass  # it exists already
 
 
 def remove_label(repo, number, label):
@@ -228,15 +246,36 @@ def git(*args):
                           check=True, capture_output=True, text=True).stdout
 
 
-def is_ancestor(old, new):
-    return subprocess.run(["git", "-C", os.environ["SRC"], "merge-base", "--is-ancestor", old, new],
-                          capture_output=True).returncode == 0
+def have_commit(sha):
+    """True if the commit is in the clone, fetching it if needed: after a
+    rebase or force-push, an earlier reviewed commit is on no branch."""
+    def present():
+        return subprocess.run(["git", "-C", os.environ["SRC"], "cat-file", "-e", f"{sha}^{{commit}}"],
+                              capture_output=True).returncode == 0
+    if not present():
+        subprocess.run(["git", "-C", os.environ["SRC"], "fetch", "--quiet", "--no-tags", "origin", sha],
+                       capture_output=True)
+    return present()
 
 
-def changed(rng):
+def carried(reviewed, base, head):
+    """The tree of the reviewed commit carried onto the base branch commit
+    that head is built on, or None if it does not merge cleanly. Diffing it
+    with head gives the author's changes since that review and nothing from
+    the base branch, whether the author merged the base branch in, rebased
+    onto it, or neither."""
+    if not have_commit(reviewed):
+        return None
+    onto = git("merge-base", base, head).strip()
+    r = subprocess.run(["git", "-C", os.environ["SRC"], "merge-tree", "--write-tree", onto, reviewed],
+                       capture_output=True, text=True)
+    return r.stdout.split("\n", 1)[0].strip() if r.returncode == 0 else None
+
+
+def changed(*rng):
     """(path, changed lines) for each file the range changes."""
     files = []
-    for line in git("diff", "--numstat", "--no-renames", rng).splitlines():
+    for line in git("diff", "--numstat", "--no-renames", *rng).splitlines():
         added, deleted, path = line.split("\t", 2)
         lines = 0 if added == "-" else int(added) + int(deleted)
         files.append((path, max(lines, 1)))
@@ -267,13 +306,13 @@ def split(files):
     return parts or [[]]
 
 
-def previous_review(repo, number, head, base_ref):
-    """The latest verdict on an earlier commit of this branch, with every
-    finding so far and its status. Open blockers become accepted if the
-    gatekeeper overrode that verdict. None means the head needs a full review."""
+def previous_review(repo, number, head):
+    """The latest verdict on an earlier commit of this PR, with every finding
+    so far and its status. Open blockers become accepted if that verdict was
+    overridden. None means there is no earlier review."""
     found = None
     for verdict, at, _ in verdicts(repo, number):
-        if verdict["sha"] != head and "findings" in verdict and is_ancestor(verdict["sha"], head):
+        if verdict["sha"] != head and "findings" in verdict:
             found = (verdict, at)
     if not found:
         return None
@@ -283,21 +322,28 @@ def previous_review(repo, number, head, base_ref):
          "where": f["where"], "sha": verdict["sha"], "status": "open"}
         for k, f in enumerate(verdict["findings"], 1)]
     blockers = [f for f in register if f["label"] == "blocking" and f["status"] == "open"]
-    if blockers and override_valid(repo, number, gatekeeper_for(base_ref), at):
+    if blockers and override_valid(repo, number, at):
         for f in blockers:
             f["status"] = "accepted"
     return {"sha": verdict["sha"], "register": register,
-            "sensitive": verdict["sensitive"], "triggers": verdict.get("triggers", [])}
+            "sensitive": verdict["sensitive"], "triggers": verdict.get("triggers", []),
+            "categories": verdict.get("categories", {})}
 
 
-def run_section(i, n, part, prev, recheck, review, total_files):
+def run_section(i, n, part, prev, full, recheck, review, total_files):
     """The end of the prompt for part i: what to review and where it is."""
-    if prev:
-        mode = (f"Re-review of the commits since `{prev['sha'][:7]}`, the last reviewed commit, "
-                f"part {i} of {n}. Follow **Re-reviews** above.")
+    if not full:
+        mode = (f"Re-review of the changes since `{prev['sha'][:7]}`, the last reviewed commit, "
+                f"part {i} of {n}. The diff leaves out what came from the base branch. "
+                "Follow **Re-reviews** above.")
+    elif prev:
+        mode = (f"Full review, part {i} of {n}. The last reviewed commit, `{prev['sha'][:7]}`, no "
+                "longer applies cleanly to the base branch, so every change is reviewed again. Also "
+                "re-check the earlier findings listed below as in **Re-reviews** step 1, and do not "
+                "report them again as new findings.")
     else:
         mode = f"Full review, part {i} of {n}."
-    others = "other parts, or by earlier reviews" if prev else "other parts"
+    others = "other parts" if full else "other parts, or by earlier reviews"
     s = ["## This run", "", f"**Mode:** {mode}", "",
          f"**Your files:** {len(part)} files, {sum(k for _, k in part)} changed lines. Review only "
          f"these. The PR changes {total_files} files in all; the rest are covered by {others}.", ""]
@@ -308,7 +354,7 @@ def run_section(i, n, part, prev, recheck, review, total_files):
           f"- The diff of your files: {review}/part-{i}.patch",
           f"- Upstream issue: {review}/issue.json",
           "- Source tree at PR head: the current working directory"]
-    if not prev:
+    if full:
         s += ["", "You own checks P1 and P4 for the whole PR: use pr.json, files.txt and the issue."
               if i == 1 else "Skip checks P1 and P4: part 1 covers them for the whole PR."]
     if recheck:
@@ -322,13 +368,15 @@ def run_section(i, n, part, prev, recheck, review, total_files):
 
 def plan():
     repo, number = os.environ["REPO"], int(os.environ["PR_NUMBER"])
-    head, base, base_ref = os.environ["HEAD_SHA"], os.environ["BASE_SHA"], os.environ["BASE_REF"]
+    head, base = os.environ["HEAD_SHA"], os.environ["BASE_SHA"]
     review = Path(os.environ["REVIEW_DIR"])
 
-    prev = previous_review(repo, number, head, base_ref)
-    rng = f"{prev['sha']}..{head}" if prev else f"{base}...{head}"
+    prev = previous_review(repo, number, head)
+    old = carried(prev["sha"], base, head) if prev else None
+    full = old is None
+    rng = [f"{base}...{head}"] if full else [old, head]
     all_files = changed(f"{base}...{head}")
-    parts = split(changed(rng))
+    parts = split(changed(*rng))
     (review / "files.txt").write_text("".join(f"{p}\t{n}\n" for p, n in all_files))
 
     part_of = {path: i for i, part in enumerate(parts, 1) for path, _ in part}
@@ -342,15 +390,16 @@ def plan():
 
     for i, part in enumerate(parts, 1):
         paths = [p for p, _ in part]
-        diff = git("diff", "--no-color", "--no-renames", rng, "--", *paths) if paths else ""
+        diff = git("diff", "--no-color", "--no-renames", *rng, "--", *paths) if paths else ""
         (review / f"part-{i}.patch").write_text(diff)
         (review / f"part-{i}.md").write_text(
-            run_section(i, len(parts), part, prev, recheck[i], review, len(all_files)))
-    (review / "plan.json").write_text(json.dumps({"parts": len(parts), "previous": prev}))
+            run_section(i, len(parts), part, prev, full, recheck[i], review, len(all_files)))
+    (review / "plan.json").write_text(json.dumps({"parts": len(parts), "previous": prev, "full": full}))
 
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         out.write(f"parts={json.dumps(list(range(1, len(parts) + 1)))}\n")
-    kind = f"re-review since {prev['sha'][:7]}" if prev else "full review"
+    kind = (f"re-review since {prev['sha'][:7]}" if not full
+            else f"full review (since {prev['sha'][:7]} does not apply cleanly)" if prev else "full review")
     print(f"{kind}: {len(parts)} part(s): " + ", ".join(
         f"{len(p)} files/{sum(k for _, k in p)} lines" for p in parts))
 
@@ -436,13 +485,60 @@ def label_of(f):
     return label if label in LETTERS else None
 
 
-def part_body(i, n, report, ids, counts):
+FINDING_HEAD = re.compile(r"^\*\*\[([^\]]+)\]\s*(.+?)\*\*\s*$")
+
+
+def summary_html(text):
+    """Markdown title text as HTML for a <summary>, which GitHub does not
+    render as Markdown."""
+    return re.sub(r"`([^`]+)`", r"<code>\1</code>", html.escape(text, quote=False))
+
+
+def fold_findings(text):
+    """Fold each finding of a report under its own heading line, e.g.
+    "S11 · should-fix · C3 · title". A finding runs from its bold
+    "**[ID] ...**" line to the next finding, heading or the end, and code
+    fences inside it are kept whole."""
+    out, block, fence = [], None, None
+
+    def close():
+        if block:
+            head, body = block
+            out.extend([f"<details><summary><b>{html.escape(head[0])}</b> · {summary_html(head[1])}</summary>",
+                        "", *"\n".join(body).strip("\n").split("\n"), "", "</details>", ""])
+
+    for line in text.split("\n"):
+        stripped = line.lstrip()
+        if fence:
+            if stripped.startswith(fence):
+                fence = None
+        elif stripped.startswith(("```", "~~~")):
+            fence = stripped[:3]
+        else:
+            m = FINDING_HEAD.match(line)
+            if m or re.match(r"#{1,6} ", line):
+                close()
+                block = ((m.group(1), m.group(2)), []) if m else None
+                if m:
+                    continue
+        if block:
+            block[1].append(line)
+        else:
+            out.append(line)
+    close()
+    return "\n".join(out).strip()
+
+
+def part_body(i, n, report, ids, found):
     """Part i's report, folded, with its own finding numbers replaced by the
-    PR-wide ones."""
+    PR-wide ones. The part's heading line lists those numbers, and each
+    finding is folded on its own."""
     text = re.sub(JSON_BLOCK, "", report, flags=re.S).strip()
     text = re.sub(r"^#{2,3} ", "#### ", text, flags=re.M)
-    text = re.sub(r"\[(F-\d+)\]", lambda m: f"[{ids.get(m.group(1), m.group(1))}]", text)
-    return f"<details><summary>Part {i} of {n}: {counts}</summary>\n\n{text}\n\n</details>"
+    text = re.sub(r"\bF-\d+\b", lambda m: ids.get(m.group(0), m.group(0)), text)
+    listed = ", ".join(f["id"] for f in found)
+    head = f"Part {i} of {n}: {counts_text(found)}" + (f" · {listed}" if listed else "")
+    return f"<details><summary>{head}</summary>\n\n{fold_findings(text)}\n\n</details>"
 
 
 def counts_text(found):
@@ -458,26 +554,43 @@ def findings_table(repo, rows):
     out = ["| ID | Status | Check | Finding | Where | Report |", "| --- | --- | --- | --- | --- | --- |"]
     for f in rows:
         title = f["title"].replace("|", "\\|")
-        status = {"open": "open", "accepted": "accepted by the gatekeeper",
+        status = {"open": "open", "accepted": "accepted",
                   "fixed": f"fixed in `{f.get('fixed_in', '')[:7]}`"}[f["status"]]
         if f["status"] != "open":
             title = f"~~{title}~~"
         path, _, line = f["where"].partition(":")
         url = f"https://github.com/{repo}/blob/{f['sha']}/{path}" + (f"#L{line}" if line.isdigit() else "")
         where = f"[`{path.rsplit('/', 1)[-1]}{':' + line if line else ''}`]({url})" if path else ""
-        report = f"[`{f['sha'][:7]}`]({f['link']})" if f.get("link") else f"`{f['sha'][:7]}`"
+        label = f"`{f['sha'][:7]}`" + (f" · part {f['report_part']}" if f.get("report_part") else "")
+        report = f"[{label}]({f['link']})" if f.get("link") else label
         out.append(f"| **{f['id']}** | {status} | {f['check']} | {title} | {where} | {report} |")
     return out
 
 
+def sensitive_section(verdict):
+    """The summary's account of why the PR is sensitive: its categories, and
+    the triggers under each. Triggers from reviews before categories existed
+    are listed apart."""
+    cats = verdict["categories"]
+    named = {t for why in cats.values() for t in why}
+    loose = [t for t in verdict["triggers"] if t not in named]
+    head = "**Sensitive:** " + (", ".join(f"`{SENSITIVE_LABEL}:{c}`" for c in cats) or "yes")
+    lines = [f"- **{c}:** " + "; ".join(why) for c, why in cats.items()]
+    if loose:
+        lines.append(("- **Not categorised:** " if cats else "- ") + "; ".join(loose))
+    if not lines:
+        return head
+    return "\n".join([head, "", "<details><summary>Why</summary>", "", *lines, "", "</details>"])
+
+
 def post_verdict():
     repo, number = os.environ["REPO"], int(os.environ["PR_NUMBER"])
-    sha, base_ref = os.environ["HEAD_SHA"], os.environ["BASE_REF"]
+    sha = os.environ["HEAD_SHA"]
     action = os.environ.get("EVENT_ACTION", "")
     review = Path(os.environ["REVIEW_DIR"])
 
     planned = json.loads((review / "plan.json").read_text())
-    prev, n = planned["previous"], planned["parts"]
+    prev, n, full = planned["previous"], planned["parts"], planned.get("full", not planned["previous"])
     results = {i: part_result(review / "results", i) for i in range(1, n + 1)}
     missing = [str(i) for i, r in results.items() if r is None]
     if missing:
@@ -499,6 +612,7 @@ def post_verdict():
 
     sensitive = bool(prev and prev["sensitive"])
     triggers = list(prev["triggers"]) if prev else []
+    categories = {c: list(t) for c, t in (prev or {}).get("categories", {}).items()}
     found, ids = {}, {}
     for i, (_, v, _) in results.items():
         listed = [f for f in v.get("findings") or [] if isinstance(f, dict) and label_of(f)]
@@ -510,16 +624,23 @@ def post_verdict():
             last[letter] += 1
             new = {"id": f"{letter}{last[letter]}", "label": label_of(f), "check": str(f.get("check", "")),
                    "title": str(f.get("title") or "not listed; see the report"),
-                   "where": str(f.get("where", "")), "sha": sha, "status": "open"}
+                   "where": str(f.get("where", "")), "sha": sha, "status": "open", "report_part": i}
             if f.get("ref"):
                 ids[i][str(f["ref"])] = new["id"]
             found[i].append(new)
-        sensitive |= bool(v.get("sensitive"))
+        hit = v.get("sensitive_categories") if isinstance(v.get("sensitive_categories"), dict) else {}
+        for c, why in hit.items():
+            why = [str(t) for t in why] if isinstance(why, list) else [str(why)]
+            if c in SENSITIVE_CATEGORIES:
+                categories.setdefault(c, [])
+                categories[c] += [t for t in why if t not in categories[c]]
+            triggers += [t for t in why if t not in triggers]
+        sensitive |= bool(v.get("sensitive")) or bool(hit)
         triggers += [t for t in v.get("sensitive_triggers", []) if t not in triggers]
 
     reports, chunk = [], []
     for i, (report, _, _) in results.items():
-        text = part_body(i, n, report, ids[i], counts_text(found[i]))
+        text = part_body(i, n, report, ids[i], found[i])
         if chunk and len("\n\n".join(chunk + [text])) > MAX_COMMENT:
             reports.append(chunk)
             chunk = []
@@ -539,6 +660,7 @@ def post_verdict():
     blockers = [f for f in register if f["label"] == "blocking" and f["status"] == "open"]
     verdict = {"pr": number, "sha": sha, "blocking": len(blockers), "sensitive": sensitive,
                "triggers": triggers,
+               "categories": {c: categories[c] for c in SENSITIVE_CATEGORIES if c in categories},
                "findings": [{k: f[k] for k in ("id", "check", "title", "where")} for f in blockers],
                "accepted": [f["id"] for f in register if f["status"] == "accepted"],
                "register": register, "last": last}
@@ -553,13 +675,15 @@ def post_verdict():
 
     still = {label: sum(1 for f in register if f["label"] == label and f["status"] == "open")
              for label in LETTERS}
-    run = (f"a re-review of the commits since `{prev['sha'][:7]}`" if prev else "a full review") \
+    run = (f"a re-review of the changes since `{prev['sha'][:7]}`" if not full else "a full review") \
         + f" of `{sha[:7]}` in {n} part(s)"
     summary = [f"## Automated review: {still['blocking']} blocking · {still['should-fix']} should fix "
                f"· {questions(still['question'])}", "",
                f"_This comment is updated by every review. The last was {run}; its "
                f"[full reports]({part_link[1]})._"]
-    headings = {"blocking": "Blocking", "should-fix": "Should fix", "question": "Questions for the gatekeeper"}
+    if sensitive:
+        summary += ["", sensitive_section(verdict)]
+    headings = {"blocking": "Blocking", "should-fix": "Should fix", "question": "Questions for the reviewer"}
     for label, heading in headings.items():
         rows = sorted((f for f in register if f["label"] == label),
                       key=lambda f: (f["status"] != "open", int(f["id"][1:])))
@@ -586,98 +710,32 @@ def post_verdict():
         comment(repo, number, body)
 
     if verdict["sensitive"]:
-        add_labels(repo, number, [SENSITIVE_LABEL])
+        for c in verdict["categories"]:
+            ensure_label(repo, f"{SENSITIVE_LABEL}:{c}", SENSITIVE_CATEGORIES[c])
+        add_labels(repo, number, [SENSITIVE_LABEL] + [f"{SENSITIVE_LABEL}:{c}" for c in verdict["categories"]])
     else:
         remove_label(repo, number, SENSITIVE_LABEL)
 
     if verdict["blocking"] == 0:
-        author = pr["user"]["login"]
-        reviewers = []
-        gk = gatekeeper_for(base_ref)
-        if gk and gk != author:
-            reviewers.append(gk)
-        if verdict["sensitive"]:
-            reviewers += [u for u in roster()["security_reviewers"] if u not in (author, gk)]
-        if reviewers:
-            api("POST", f"repos/{repo}/pulls/{number}/requested_reviewers", {"reviewers": reviewers})
         add_labels(repo, number, [IN_REVIEW_LABEL])
 
 
 def check_verdict():
     repo, number = os.environ["REPO"], int(os.environ["PR_NUMBER"])
-    sha, base_ref = os.environ["HEAD_SHA"], os.environ["BASE_REF"]
+    sha = os.environ["HEAD_SHA"]
     found = find_verdict(repo, number, sha)
     if not found:
         fail([f"No automated review verdict for head commit {sha[:7]}."])
     verdict, at = found
-    if verdict["blocking"] > 0 and not override_valid(repo, number, gatekeeper_for(base_ref), at):
-        fail([f"Automated review reported {verdict['blocking']} blocking finding(s). Fix them, or the "
-              f"gatekeeper adds the '{OVERRIDE_LABEL}' label with a reason, then re-run this job."])
+    if verdict["blocking"] > 0 and not override_valid(repo, number, at):
+        fail([f"Automated review reported {verdict['blocking']} blocking finding(s). Fix them, or someone "
+              f"who has not contributed to this PR adds the '{OVERRIDE_LABEL}' label with a reason, "
+              "then re-run this job."])
     print(f"Verdict OK for {sha[:7]}: blocking={verdict['blocking']}")
 
 
-def final_gate():
-    repo = os.environ["REPO"]
-    m = re.search(r"/pr-(\d+)-([0-9a-f]{40})$", os.environ["MERGE_GROUP_HEAD_REF"])
-    if not m:
-        fail(["Cannot identify the PR from the merge group ref."])
-    number, sha = int(m.group(1)), m.group(2)
-    pr = get(f"repos/{repo}/pulls/{number}")
-    base_ref = pr["base"]["ref"]
-    problems = []
-
-    if not base_ref.startswith("staging/"):
-        print(f"Base {base_ref} is not a staging branch; nothing to enforce.")
-        return
-    if pr["head"]["sha"] != sha:
-        problems.append("The PR head changed after it entered the queue.")
-
-    gk = gatekeeper_for(base_ref)
-    who = contributors(repo, number, pr)
-    approved = approvers_on(repo, number, sha)
-
-    if not gk:
-        problems.append(f"No open work item with a gatekeeper for {base_ref}.")
-    elif gk in who:
-        problems.append(f"Gatekeeper {gk} contributed to this PR and cannot approve it. Reassign the work item.")
-    elif gk not in approved:
-        problems.append(f"Gatekeeper {gk} has not approved commit {sha[:7]}.")
-
-    found = find_verdict(repo, number, sha)
-    if not found:
-        problems.append(f"No automated review verdict for commit {sha[:7]}.")
-    else:
-        verdict, at = found
-        if verdict["blocking"] > 0 and not override_valid(repo, number, gk, at):
-            problems.append("Blocking automated findings have not been fixed or overridden by the gatekeeper.")
-        if verdict["sensitive"]:
-            security = set(roster()["security_reviewers"]) - who - {gk}
-            if not approved & security:
-                problems.append("Sensitive change: needs an approval from the security group "
-                                "(not the gatekeeper or a contributor).")
-
-    if problems:
-        fail(problems)
-    print(f"PR #{number} passes the final gate. Gatekeeper: {gk}. Approvers: {', '.join(sorted(approved))}")
-
-
-def pick_gatekeeper():
-    """Least-loaded gatekeeper from the roster, excluding the author."""
-    author = os.environ["AUTHOR"]
-    load = {u: 0 for u in roster()["gatekeepers"] if u != author}
-    if not load:
-        fail(["No eligible gatekeeper in roster.json"])
-    for issue in get_all(f"repos/{REVIEW_REPO}/issues?labels={WORK_ITEM_LABEL}&state=open"):
-        for a in issue["assignees"]:
-            if a["login"] in load:
-                load[a["login"]] += 1
-    choice = min(load, key=lambda u: load[u])  # ties go to roster order
-    print(choice)
-
-
 if __name__ == "__main__":
-    commands = {"plan": plan, "post-verdict": post_verdict, "check-verdict": check_verdict,
-                "final-gate": final_gate, "pick-gatekeeper": pick_gatekeeper}
+    commands = {"plan": plan, "post-verdict": post_verdict, "check-verdict": check_verdict}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         fail([f"usage: gate.py {{{'|'.join(commands)}}}"])
     commands[sys.argv[1]]()

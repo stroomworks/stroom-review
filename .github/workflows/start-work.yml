@@ -1,5 +1,7 @@
-# Start a piece of work: create the protected staging branch, assign a
-# gatekeeper from the rota, and open a tracking issue that records both.
+# Start a piece of work: sync the target branch from upstream and create the
+# protected staging branch from it, named staging/<target>/gh-<issue>-<slug>.
+# The target in the name says which mirror branch the work follows and where
+# its final PR goes.
 #
 # Run from the Actions tab of stroomworks/stroom-review.
 # Uses the stroomworks-bot GitHub App, which is the only actor allowed to
@@ -22,13 +24,9 @@ on:
         description: "Upstream branch the work targets (master, or a release branch such as 7.13)"
         required: true
         default: master
-      author:
-        description: "GitHub login of the author (defaults to you)"
-        required: false
 
 permissions:
   contents: read
-  issues: read
 
 jobs:
   start:
@@ -39,18 +37,13 @@ jobs:
       ISSUE: ${{ inputs.upstream_issue }}
       SLUG: ${{ inputs.slug }}
       TARGET: ${{ inputs.target }}
-      AUTHOR: ${{ inputs.author || github.actor }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
       - name: Validate inputs
         run: |
           [[ "$ISSUE" =~ ^[0-9]+$ ]] || { echo "::error::Issue must be a number"; exit 1; }
           [[ "$SLUG" =~ ^[a-z0-9][a-z0-9-]{1,40}$ ]] || { echo "::error::Bad slug"; exit 1; }
           [[ "$TARGET" =~ ^(master|[0-9]+\.[0-9]+)$ ]] || { echo "::error::Bad target"; exit 1; }
-          echo "BRANCH=staging/gh-$ISSUE-$SLUG" >> "$GITHUB_ENV"
+          echo "BRANCH=staging/$TARGET/gh-$ISSUE-$SLUG" >> "$GITHUB_ENV"
 
       - name: Bot token
         id: app
@@ -59,12 +52,7 @@ jobs:
           app-id: ${{ vars.STROOMWORKS_BOT_APP_ID }}
           private-key: ${{ secrets.STROOMWORKS_BOT_PRIVATE_KEY }}
           owner: stroomworks
-          repositories: stroom,stroom-review
-
-      - name: Choose gatekeeper (rota, never the author)
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: echo "GATEKEEPER=$(python3 scripts/gate.py pick-gatekeeper)" >> "$GITHUB_ENV"
+          repositories: stroom
 
       - name: Sync target from upstream and create the staging branch
         env:
@@ -73,33 +61,10 @@ jobs:
           gh api -X POST "repos/$FORK/merge-upstream" -f branch="$TARGET"
           sha=$(gh api "repos/$FORK/git/ref/heads/$TARGET" --jq .object.sha)
           gh api -X POST "repos/$FORK/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$sha"
-
-      - name: Open the tracking issue
-        env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-        run: |
-          body=$(cat <<EOF
-          | | |
-          | --- | --- |
-          | Upstream issue | https://github.com/$UPSTREAM/issues/$ISSUE |
-          | Staging branch | [\`$BRANCH\`](https://github.com/$FORK/tree/$BRANCH) |
-          | Targets | \`$UPSTREAM:$TARGET\` |
-          | Author | @$AUTHOR |
-          | Gatekeeper | @$GATEKEEPER (assignee; reassign if needed, never to a contributor) |
-
-          Open work PRs from \`work/$AUTHOR/...\` branches into \`$BRANCH\`.
-          When the work is complete and every follow-up below is done or struck
-          through with a reason, the gatekeeper opens the PR from \`$BRANCH\` to
-          \`$UPSTREAM:$TARGET\`.
-
-          ## Follow-ups
-
-          Smaller findings deferred from merged work PRs. The gatekeeper adds one
-          item per deferred comment, linking it, and ticks it when the fix merges.
-
-          <!-- - [ ] <what> (link to the review comment) -->
-          EOF
-          )
-          gh issue create --repo "$GITHUB_REPOSITORY" --title "$BRANCH" \
-            --label work-item --assignee "$GATEKEEPER" --body "$body"
-          echo "Created $BRANCH with gatekeeper $GATEKEEPER" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "Created [\`$BRANCH\`](https://github.com/$FORK/tree/$BRANCH) from \`$TARGET\`"
+            echo "for https://github.com/$UPSTREAM/issues/$ISSUE."
+            echo
+            echo "Open work PRs into \`$BRANCH\` from any branch. When the work is complete,"
+            echo "open the PR from \`$BRANCH\` to \`$UPSTREAM:$TARGET\`."
+          } >> "$GITHUB_STEP_SUMMARY"
