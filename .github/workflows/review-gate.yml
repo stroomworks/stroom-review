@@ -51,6 +51,8 @@ jobs:
   #    or rebase, and re-checks the blockers that verdict left open. If the
   #    last reviewed commit no longer applies cleanly to the base, it reviews
   #    everything again and still re-checks the earlier findings.
+  #    Either way it also checks the open follow-ups that earlier PRs into the
+  #    same staging branch left, in the files it reviews (see follow-ups.yml).
   ai-plan:
     # This file is also an ordinary workflow here, where there is nothing to gate.
     if: github.event_name == 'pull_request' && github.repository != 'stroomworks/stroom-review'
@@ -67,6 +69,7 @@ jobs:
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       BASE_REF: ${{ github.event.pull_request.base.ref }}
+      BOT_LOGIN: stroomworks-bot[bot]   # only its follow-ups issues are read
       SRC: ${{ github.workspace }}/src
       REVIEW_DIR: ${{ github.workspace }}/review
     outputs:

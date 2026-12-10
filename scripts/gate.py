@@ -11,6 +11,14 @@ Subcommands:
   check-verdict  Fail unless the Claude verdict for the head commit has no
                  blocking findings, or someone who is not a contributor has
                  overridden them.
+  follow-ups     Run on a schedule: for each PR merged into a staging branch,
+                 add the findings it left open to that branch's follow-ups
+                 issue, and tick the ones it fixed.
+
+Follow-ups: findings still open or accepted when a PR merges go into one
+issue per staging branch. Later reviews of PRs into that branch check the
+open ones in the files they change, and an item is ticked when the PR that
+fixed it merges. People can also tick items by hand.
 
 Merging also needs one approval, which GitHub enforces itself: from anyone
 with write access other than the author or the last pusher.
@@ -66,6 +74,13 @@ PART_LINES = int(os.environ.get("PART_LINES", "3000"))
 PART_GUARD = int(os.environ.get("PART_GUARD", "100"))
 MATRIX_LIMIT = 256
 LARGE_LABEL = "ai-review:large"
+FOLLOW_UPS_LABEL = "follow-ups"
+RECORDED_LABEL = "follow-ups:recorded"
+FOLLOW_UPS_MARKER = "<!-- review-gate:follow-ups "
+FOLLOW_UPS_COLOR = "fbca04"
+# The bot that writes follow-ups issues. Issues by anyone else are ignored.
+BOT_LOGIN = os.environ.get("BOT_LOGIN", "stroomworks-bot[bot]")
+TICK = re.compile(r"^- \[([ xX])\] \*\*#(\d+) · ([BSQ]\d+)\*\*", re.M)
 JSON_BLOCK = r"```json\s*(\{.*?\})\s*```"
 LETTERS = {"blocking": "B", "should-fix": "S", "question": "Q"}
 OIDC_ISSUER = "https://token.actions.githubusercontent.com"
@@ -215,10 +230,10 @@ def add_labels(repo, number, labels):
     api("POST", f"repos/{repo}/issues/{number}/labels", {"labels": labels})
 
 
-def ensure_label(repo, name, description):
+def ensure_label(repo, name, description, color=SENSITIVE_COLOR):
     """Create the label with a description if the repository lacks it."""
     try:
-        api("POST", f"repos/{repo}/labels", {"name": name, "color": SENSITIVE_COLOR,
+        api("POST", f"repos/{repo}/labels", {"name": name, "color": color,
                                               "description": description[:100]})
     except Exception:
         pass  # it exists already
@@ -243,6 +258,80 @@ def fail(messages):
     for m in messages:
         print(f"::error::{m}")
     sys.exit(1)
+
+
+# --- Follow-ups --------------------------------------------------------------
+
+def follow_ups_issue(repo, branch):
+    """The bot's follow-ups issue for a staging branch, with its items, after
+    applying any boxes people ticked or unticked by hand. (None, []) if there
+    is none yet."""
+    for issue in get_all(f"repos/{repo}/issues?labels={FOLLOW_UPS_LABEL}&state=all"):
+        if issue["user"]["login"] != BOT_LOGIN or "pull_request" in issue:
+            continue
+        body = issue["body"] or ""
+        m = re.search(re.escape(FOLLOW_UPS_MARKER) + r"(\{.*\}) -->", body)
+        try:
+            state = json.loads(m.group(1)) if m else {}
+        except ValueError:
+            continue
+        if state.get("branch") == branch:
+            items = state.get("items", [])
+            ticked = {f"#{t[1]} {t[2]}": t[0] != " " for t in TICK.findall(body)}
+            for f in items:
+                box = ticked.get(f["key"])
+                if box and f["status"] == "open":
+                    f["status"] = "done"
+                elif box is False and f["status"] != "open":
+                    f["status"] = "open"
+                    f.pop("fixed_by", None)
+            return issue, items
+    return None, []
+
+
+def follow_up_line(repo, f):
+    path, _, line = f["where"].partition(":")
+    url = f"https://github.com/{repo}/blob/{f['sha']}/{path}" + (f"#L{line}" if line.isdigit() else "")
+    where = f" · [`{path.rsplit('/', 1)[-1]}{':' + line if line else ''}`]({url})" if path else ""
+    report = f" · [report]({f['link']})" if f.get("link") else ""
+    label = f["label"] + (" (accepted)" if f.get("accepted") else "")
+    done = {"open": "", "done": " · ticked by hand",
+            "fixed": f" · fixed by #{f.get('fixed_by')}"}[f["status"]]
+    title = f["title"].replace("\n", " ")
+    return (f"- [{' ' if f['status'] == 'open' else 'x'}] **#{f['pr']} · {f['id']}** · {label} · "
+            f"{f['check']} · {title}{where}{report}{done}")
+
+
+def follow_ups_body(repo, branch, items):
+    still = [f for f in items if f["status"] == "open"]
+    done = [f for f in items if f["status"] != "open"]
+    out = [f"Findings that were still open, or accepted, when their PRs merged into `{branch}`.", "",
+           "A later PR into this branch that changes a finding's file is checked against it by the "
+           "automated review, and the finding is ticked when that PR merges. Tick a finding by hand "
+           "if it is dealt with another way, or untick it to reopen it. This issue closes when every "
+           "finding is ticked, and reopens if a new one is added.", "",
+           f"### Open ({len(still)})", ""]
+    out += [follow_up_line(repo, f) for f in still] or ["None."]
+    if done:
+        out += ["", f"<details><summary>Done ({len(done)})</summary>", ""]
+        out += [follow_up_line(repo, f) for f in done] + ["", "</details>"]
+    # ">" escaped, so no title can end the HTML comment early
+    hidden = json.dumps({"branch": branch, "items": items}, separators=(",", ":")).replace(">", "\\u003e")
+    return "\n".join(out) + f"\n\n{FOLLOW_UPS_MARKER}{hidden} -->"
+
+
+def save_follow_ups(repo, branch, issue, items):
+    """Create or update the branch's follow-ups issue, open while any finding
+    is open. Returns the issue."""
+    body = follow_ups_body(repo, branch, items)
+    state = "open" if any(f["status"] == "open" for f in items) else "closed"
+    if issue:
+        return api("PATCH", f"repos/{repo}/issues/{issue['number']}", {"body": body, "state": state})[0]
+    issue = api("POST", f"repos/{repo}/issues", {"title": f"Follow-ups: {branch}", "body": body,
+                                                  "labels": [FOLLOW_UPS_LABEL]})[0]
+    if state == "closed":
+        issue = api("PATCH", f"repos/{repo}/issues/{issue['number']}", {"state": "closed"})[0]
+    return issue
 
 
 # --- Planning the review -----------------------------------------------------
@@ -332,10 +421,11 @@ def previous_review(repo, number, head):
             f["status"] = "accepted"
     return {"sha": verdict["sha"], "register": register,
             "sensitive": verdict["sensitive"], "triggers": verdict.get("triggers", []),
-            "categories": verdict.get("categories", {})}
+            "categories": verdict.get("categories", {}),
+            "followups_fixed": verdict.get("followups_fixed", [])}
 
 
-def run_section(i, n, part, prev, full, recheck, review, total_files):
+def run_section(i, n, part, prev, full, recheck, review, total_files, followups=()):
     """The end of the prompt for part i: what to review and where it is."""
     if not full:
         mode = (f"Re-review of the changes since `{prev['sha'][:7]}`, the last reviewed commit, "
@@ -366,6 +456,10 @@ def run_section(i, n, part, prev, full, recheck, review, total_files):
         s += ["", "**Earlier findings to re-check:**", ""]
         s += [f"- `{f['id']}` · {f['label']} · {f['check']} · {f['title']} · `{f['where']}`"
               for f in recheck]
+    if followups:
+        s += ["", "**Follow-ups from earlier PRs into this staging branch:**", ""]
+        s += [f"- `{f['key']}` · {f['label']} · {f['check']} · {f['title']} · `{f['where']}`"
+              for f in followups]
     return "\n".join(s) + "\n"
 
 
@@ -409,13 +503,27 @@ def plan():
             f["part"] = part_of.get(path, 1)
             recheck[f["part"]].append(f)
 
+    # Open follow-ups from earlier PRs into this staging branch, in files
+    # this run reviews, for the part that has the file.
+    followups = {i: [] for i in recheck}
+    issue = None
+    if os.environ.get("BASE_REF", "").startswith("staging/"):
+        issue, items = follow_ups_issue(repo, os.environ["BASE_REF"])
+        for f in items:
+            path = f["where"].split(":")[0]
+            if f["status"] == "open" and path in part_of:
+                followups[part_of[path]].append(f)
+
     for i, part in enumerate(parts, 1):
         paths = [p for p, _ in part]
         diff = git("diff", "--no-color", "--no-renames", *rng, "--", *paths) if paths else ""
         (review / f"part-{i}.patch").write_text(diff)
         (review / f"part-{i}.md").write_text(
-            run_section(i, len(parts), part, prev, full, recheck[i], review, len(all_files)))
-    (review / "plan.json").write_text(json.dumps({"parts": len(parts), "previous": prev, "full": full}))
+            run_section(i, len(parts), part, prev, full, recheck[i], review, len(all_files), followups[i]))
+    (review / "plan.json").write_text(json.dumps({
+        "parts": len(parts), "previous": prev, "full": full,
+        "followups": {f["key"]: i for i, fs in followups.items() for f in fs},
+        "followups_issue": issue["html_url"] if issue else None}))
 
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         out.write(f"parts={json.dumps(list(range(1, len(parts) + 1)))}\n")
@@ -423,6 +531,9 @@ def plan():
             else f"full review (since {prev['sha'][:7]} does not apply cleanly)" if prev else "full review")
     print(f"{kind}: {len(parts)} part(s): " + ", ".join(
         f"{len(p)} files/{sum(k for _, k in p)} lines" for p in parts))
+    checks = sum(len(fs) for fs in followups.values())
+    if checks:
+        print(f"Checking {checks} follow-up(s) from earlier PRs: {issue['html_url']}")
 
 
 def part_result(results, i):
@@ -625,6 +736,15 @@ def post_verdict():
         part = f.pop("part", None)
         if part and f["status"] == "open" and (results[part][1].get("previous") or {}).get(f["id"]) == "fixed":
             f["status"], f["fixed_in"] = "fixed", sha
+    # Follow-ups from earlier PRs that this PR fixes, kept across re-reviews:
+    # a later check of one overrides an earlier one.
+    fixes = set(prev.get("followups_fixed", [])) if prev else set()
+    for key, part in planned.get("followups", {}).items():
+        state = (results[part][1].get("previous") or {}).get(key)
+        if state == "fixed":
+            fixes.add(key)
+        elif state == "open":
+            fixes.discard(key)
     earlier = [(v, cid) for v, _, cid in verdicts(repo, number) if "register" in v]
     used = register + [f for v, _ in earlier for f in v["register"]]
     last = {letter: max([int(f["id"][1:]) for f in used if f["id"][0] == letter]
@@ -684,7 +804,8 @@ def post_verdict():
                "categories": {c: categories[c] for c in SENSITIVE_CATEGORIES if c in categories},
                "findings": [{k: f[k] for k in ("id", "check", "title", "where")} for f in blockers],
                "accepted": [f["id"] for f in register if f["status"] == "accepted"],
-               "register": register, "last": last}
+               "register": register, "last": last,
+               "followups_fixed": sorted(fixes, key=lambda k: (int(k.split()[0][1:]), k))}
 
     pr = get(f"repos/{repo}/pulls/{number}")
     labels = {l["name"] for l in pr["labels"]}
@@ -704,6 +825,11 @@ def post_verdict():
                f"[full reports]({part_link[1]})._"]
     if sensitive:
         summary += ["", sensitive_section(verdict)]
+    if fixes:
+        where = (f"[follow-ups issue]({planned['followups_issue']})" if planned.get("followups_issue")
+                 else "follow-ups issue")
+        summary += ["", f"**Fixes follow-ups from earlier PRs:** {', '.join(verdict['followups_fixed'])}. "
+                        f"They are ticked in the staging branch's {where} when this PR merges."]
     headings = {"blocking": "Blocking", "should-fix": "Should fix", "question": "Questions for the reviewer"}
     for label, heading in headings.items():
         rows = sorted((f for f in register if f["label"] == label),
@@ -755,8 +881,63 @@ def check_verdict():
     print(f"Verdict OK for {sha[:7]}: blocking={verdict['blocking']}")
 
 
+def follow_ups():
+    """For each PR merged into a staging branch and not yet recorded, oldest
+    merge first: tick the follow-ups its last verdict fixed, add the findings
+    it left open or accepted, then label the PR as recorded. Adding a finding
+    twice is harmless, so a run that stops part way can simply run again."""
+    repo = os.environ["REPO"]
+    merged = sorted((p for p in get_all(f"repos/{repo}/pulls?state=closed")
+                     if p["merged_at"] and p["base"]["ref"].startswith("staging/")
+                     and RECORDED_LABEL not in {l["name"] for l in p["labels"]}),
+                    key=lambda p: p["merged_at"])
+    if not merged:
+        print("No newly merged PRs into staging branches.")
+        return
+    ensure_label(repo, FOLLOW_UPS_LABEL, "Findings left open when PRs merged into a staging branch",
+                 FOLLOW_UPS_COLOR)
+    ensure_label(repo, RECORDED_LABEL, "This PR's open findings are in its staging branch's follow-ups issue",
+                 FOLLOW_UPS_COLOR)
+    issues = {}
+    for pr in merged:
+        number, branch = pr["number"], pr["base"]["ref"]
+        if branch not in issues:
+            issues[branch] = follow_ups_issue(repo, branch)
+        issue, items = issues[branch]
+        found = find_verdict(repo, number, pr["head"]["sha"])
+        if not found:
+            latest = list(verdicts(repo, number))
+            found = latest[-1][:2] if latest else None
+        if not found:
+            print(f"::warning::#{number} merged into {branch} with no automated review verdict; "
+                  "nothing to record.")
+        else:
+            verdict = found[0]
+            fixed = set(verdict.get("followups_fixed", []))
+            ticked = 0
+            for f in items:
+                if f["key"] in fixed and f["status"] == "open":
+                    f["status"], f["fixed_by"] = "fixed", number
+                    ticked += 1
+            known = {f["key"] for f in items}
+            new = [f for f in verdict.get("register", []) if f["status"] in ("open", "accepted")
+                   and f"#{number} {f['id']}" not in known]
+            # A blocker still open at merge was overridden, or the merge bypassed the gate.
+            items += [{"key": f"#{number} {f['id']}", "pr": number, "id": f["id"], "label": f["label"],
+                       "check": f["check"], "title": f["title"], "where": f["where"], "sha": f["sha"],
+                       "link": f.get("link"), "status": "open",
+                       "accepted": f["label"] == "blocking"} for f in new]
+            if issue or items:
+                issue = save_follow_ups(repo, branch, issue, items)
+                issues[branch] = (issue, items)
+            print(f"#{number} into {branch}: {len(new)} follow-up(s) added, "
+                  f"{ticked} ticked as fixed" + (f": {issue['html_url']}" if issue else ""))
+        add_labels(repo, number, [RECORDED_LABEL])
+
+
 if __name__ == "__main__":
-    commands = {"plan": plan, "post-verdict": post_verdict, "check-verdict": check_verdict}
+    commands = {"plan": plan, "post-verdict": post_verdict, "check-verdict": check_verdict,
+                "follow-ups": follow_ups}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         fail([f"usage: gate.py {{{'|'.join(commands)}}}"])
     commands[sys.argv[1]]()

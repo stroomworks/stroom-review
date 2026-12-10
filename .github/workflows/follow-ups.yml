@@ -1,0 +1,51 @@
+# Record the findings each merged PR left behind. For every PR merged into a
+# staging/* branch of stroomworks/stroom, add the findings still open or
+# accepted at merge to that branch's "Follow-ups: <branch>" issue, and tick the
+# follow-ups the PR fixed. Each PR is then labelled follow-ups:recorded so it
+# is only done once.
+#
+# The review gate reads the same issue, so the review of a later PR into the
+# branch checks the open follow-ups in the files it changes.
+#
+# Uses the stroomworks-bot GitHub App, which needs Issues: read and write on
+# stroomworks/stroom. Pin every action below to a full commit SHA before use.
+
+name: follow-ups
+
+on:
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: follow-ups
+  cancel-in-progress: false
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Bot token
+        id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.STROOMWORKS_BOT_APP_ID }}
+          private-key: ${{ secrets.STROOMWORKS_BOT_PRIVATE_KEY }}
+          owner: stroomworks
+          repositories: stroom
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - run: pip install --quiet "pyjwt[crypto]"   # pin a version
+
+      - name: Record follow-ups of merged PRs
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: stroomworks/stroom
+          BOT_LOGIN: ${{ steps.app.outputs.app-slug }}[bot]
+        run: python3 scripts/gate.py follow-ups
