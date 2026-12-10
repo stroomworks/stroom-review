@@ -74,8 +74,8 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 
 | Term | Meaning |
 | --- | --- |
-| **Sensitive** | A change that touches auth, endpoints, data deletion or migration, queries, untrusted input, files or processes, crypto, serialisation, AI/LLM, dependencies or CI. It gets the `sensitive` label so the gatekeeper knows to give it a closer look, and its summary lists the triggers. It needs no extra approval. Once a PR is sensitive, it stays sensitive. |
-| **Sensitive triggers** | The specific categories above that a change hit. |
+| **Sensitive** | A change that touches one of the sensitive categories below. It gets the `sensitive` label and one `sensitive:<category>` label per category, so the gatekeeper knows where to look harder. The summary comment lists the triggers under each category. It needs no extra approval. Once a PR is sensitive, it stays sensitive, and categories are only ever added. |
+| **Sensitive triggers** | Short notes from Claude on what in the change hit each category. |
 | **File classes** | Each file is classed as Sensitive, Core, Tests, Mechanical or Docs, which decides how closely the reviewer reads it. Mechanical files are only sampled. |
 | **Intent** | What the upstream issue asks for, written from the issue rather than the PR description. |
 | **Check IDs** | P = pull request, A = access control, B = destructive operations, C = input handling, D = secrets and data exposure, E = supply chain, F = correctness, G = tests, H = maintainability and documentation. See `review-checks-claude.md` for each check. |
@@ -86,7 +86,18 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 | --- | --- |
 | `work-item` | Marks a work-item issue. |
 | `in-review` | No open blockers, so the PR is ready for human review. |
-| `sensitive` | The change touches a sensitive area and deserves a closer human review. |
+| `sensitive` | The change touches at least one sensitive category and deserves a closer human review. Filter on it to list every sensitive PR. |
+| `sensitive:auth` | Authentication, sessions, tokens, permissions or the security context. |
+| `sensitive:endpoint` | REST resources or a new endpoint reachable from outside. |
+| `sensitive:data-change` | Deleting, purging, reprocessing, bulk-updating or migrating data, including retention and database migrations. |
+| `sensitive:query` | Query construction: SQL, search expressions, dashboard queries. |
+| `sensitive:untrusted-input` | Parsing untrusted input: XML, XSLT, JSON, user-supplied regex, uploads, content-pack import or export. |
+| `sensitive:system` | File-system paths, running processes, outbound HTTP. |
+| `sensitive:crypto` | Cryptography or secrets. |
+| `sensitive:serialisation` | Serialisation or deserialisation. |
+| `sensitive:ai` | Sending data to an AI/LLM service, or acting on its output. |
+| `sensitive:dependencies` | Dependencies, build scripts, `verification-metadata.xml`. |
+| `sensitive:ci` | CI workflows under `.github/`, or repository configuration. |
 | `ai-review:accepted` | The gatekeeper's override of the blocking findings. |
 
 ## Rulesets

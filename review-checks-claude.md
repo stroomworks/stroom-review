@@ -80,21 +80,24 @@ this prompt says which files are yours and where these inputs are:
    - Confirm the scenario is reachable.
    - Downgrade anything you cannot confirm to `question`.
 
-**Sensitive triggers.** The change touches any of:
+**Sensitive triggers.** The change is Sensitive if it touches any of these
+categories. Each one becomes a label on the PR, so name each category the
+change hits by its ID, and only use these IDs. Something that fits none of
+them is not a sensitive trigger.
 
-- authentication, sessions, tokens, permissions or the security context
-- REST resources or any new externally reachable endpoint
-- deleting, purging, reprocessing, bulk-updating or migrating data, including
-  retention and database migrations
-- query construction (SQL, search expressions, dashboard queries)
-- parsing untrusted input (XML, XSLT, JSON, user-supplied regex, uploads,
-  content-pack import/export)
-- file-system paths, process execution, outbound HTTP
-- cryptography or secrets
-- serialisation or deserialisation
-- sending data to an AI/LLM service or acting on its output
-- dependencies, build scripts, `verification-metadata.xml`
-- CI workflows under `.github/`, or repository configuration
+| ID | The change touches |
+| --- | --- |
+| `auth` | authentication, sessions, tokens, permissions or the security context |
+| `endpoint` | REST resources or any new externally reachable endpoint |
+| `data-change` | deleting, purging, reprocessing, bulk-updating or migrating data, including retention and database migrations |
+| `query` | query construction (SQL, search expressions, dashboard queries) |
+| `untrusted-input` | parsing untrusted input (XML, XSLT, JSON, user-supplied regex, uploads, content-pack import/export) |
+| `system` | file-system paths, process execution, outbound HTTP |
+| `crypto` | cryptography or secrets |
+| `serialisation` | serialisation or deserialisation |
+| `ai` | sending data to an AI/LLM service or acting on its output |
+| `dependencies` | dependencies, build scripts, `verification-metadata.xml` |
+| `ci` | CI workflows under `.github/`, or repository configuration |
 
 ## Budget
 
@@ -260,6 +263,9 @@ In the verdict:
   `where` is `path:line`, where the line is in the source file at the PR
   head, not in the patch. Earlier findings are not listed again.
 - `blocking` counts the new blocking findings.
+- `sensitive_categories` maps the ID of each category your files hit to a
+  few short triggers saying what in the change hit it. Leave it empty when
+  there are none; `sensitive` is true when it is not empty.
 - `previous` gives `fixed` or `open` for each earlier finding listed in
   **This run**. Leave it empty when there are none.
 
@@ -268,7 +274,7 @@ In the verdict:
 
 **Intent:** <2–3 sentences, and any gap with what the PR does>
 
-**Sensitive:** yes/no. <triggers and files, if yes>
+**Sensitive:** yes/no. <if yes, each category ID with its triggers and files>
 
 **Coverage:** <n> files read in full; <n> mechanical files sampled (<which>).
 **Not assessed:** <checks or files, and why, or "none">
@@ -287,6 +293,6 @@ In the verdict:
 - <What a human should verify that you could not, and where to look first>
 
 ```json
-{"blocking": <int>, "should_fix": <int>, "questions": <int>, "sensitive": <true|false>, "sensitive_triggers": ["<short>", ...], "not_assessed": ["<check ID>", ...], "findings": [{"ref": "F-1", "label": "blocking|should-fix|question", "check": "<check ID>", "title": "<title>", "where": "<path>:<line>"}, ...], "previous": {"<earlier finding id>": "fixed|open", ...}}
+{"blocking": <int>, "should_fix": <int>, "questions": <int>, "sensitive": <true|false>, "sensitive_categories": {"<category ID>": ["<short trigger>", ...], ...}, "not_assessed": ["<check ID>", ...], "findings": [{"ref": "F-1", "label": "blocking|should-fix|question", "check": "<check ID>", "title": "<title>", "where": "<path>:<line>"}, ...], "previous": {"<earlier finding id>": "fixed|open", ...}}
 ```
 ~~~~

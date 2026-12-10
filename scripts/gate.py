@@ -41,6 +41,22 @@ MARKER = "<!-- review-gate:verdict "
 OVERRIDE_LABEL = "ai-review:accepted"
 IN_REVIEW_LABEL = "in-review"
 SENSITIVE_LABEL = "sensitive"
+# Each sensitive category gets its own label, sensitive:<id>. The prompt's
+# "Sensitive triggers" table lists the same IDs.
+SENSITIVE_CATEGORIES = {
+    "auth": "Authentication, sessions, tokens, permissions or the security context",
+    "endpoint": "REST resources or a new externally reachable endpoint",
+    "data-change": "Deleting, purging, reprocessing, bulk-updating or migrating data, retention",
+    "query": "Query construction: SQL, search expressions, dashboard queries",
+    "untrusted-input": "Parsing untrusted input: XML, XSLT, JSON, user regex, uploads, import/export",
+    "system": "File-system paths, process execution, outbound HTTP",
+    "crypto": "Cryptography or secrets",
+    "serialisation": "Serialisation or deserialisation",
+    "ai": "Sending data to an AI/LLM service or acting on its output",
+    "dependencies": "Dependencies, build scripts, verification-metadata.xml",
+    "ci": "CI workflows or repository configuration",
+}
+SENSITIVE_COLOR = "d93f0b"
 WORK_ITEM_LABEL = "work-item"
 MAX_COMMENT = 60000
 PART_LINES = int(os.environ.get("PART_LINES", "6000"))
@@ -201,6 +217,15 @@ def add_labels(repo, number, labels):
     api("POST", f"repos/{repo}/issues/{number}/labels", {"labels": labels})
 
 
+def ensure_label(repo, name, description):
+    """Create the label with a description if the repository lacks it."""
+    try:
+        api("POST", f"repos/{repo}/labels", {"name": name, "color": SENSITIVE_COLOR,
+                                              "description": description[:100]})
+    except Exception:
+        pass  # it exists already
+
+
 def remove_label(repo, number, label):
     try:
         api("DELETE", f"repos/{repo}/issues/{number}/labels/{label}")
@@ -309,7 +334,8 @@ def previous_review(repo, number, head, base_ref):
         for f in blockers:
             f["status"] = "accepted"
     return {"sha": verdict["sha"], "register": register,
-            "sensitive": verdict["sensitive"], "triggers": verdict.get("triggers", [])}
+            "sensitive": verdict["sensitive"], "triggers": verdict.get("triggers", []),
+            "categories": verdict.get("categories", {})}
 
 
 def run_section(i, n, part, prev, full, recheck, review, total_files):
@@ -549,6 +575,22 @@ def findings_table(repo, rows):
     return out
 
 
+def sensitive_section(verdict):
+    """The summary's account of why the PR is sensitive: its categories, and
+    the triggers under each. Triggers from reviews before categories existed
+    are listed apart."""
+    cats = verdict["categories"]
+    named = {t for why in cats.values() for t in why}
+    loose = [t for t in verdict["triggers"] if t not in named]
+    head = "**Sensitive:** " + (", ".join(f"`{SENSITIVE_LABEL}:{c}`" for c in cats) or "yes")
+    lines = [f"- **{c}:** " + "; ".join(why) for c, why in cats.items()]
+    if loose:
+        lines.append(("- **Not categorised:** " if cats else "- ") + "; ".join(loose))
+    if not lines:
+        return head
+    return "\n".join([head, "", "<details><summary>Why</summary>", "", *lines, "", "</details>"])
+
+
 def post_verdict():
     repo, number = os.environ["REPO"], int(os.environ["PR_NUMBER"])
     sha = os.environ["HEAD_SHA"]
@@ -578,6 +620,7 @@ def post_verdict():
 
     sensitive = bool(prev and prev["sensitive"])
     triggers = list(prev["triggers"]) if prev else []
+    categories = {c: list(t) for c, t in (prev or {}).get("categories", {}).items()}
     found, ids = {}, {}
     for i, (_, v, _) in results.items():
         listed = [f for f in v.get("findings") or [] if isinstance(f, dict) and label_of(f)]
@@ -593,7 +636,14 @@ def post_verdict():
             if f.get("ref"):
                 ids[i][str(f["ref"])] = new["id"]
             found[i].append(new)
-        sensitive |= bool(v.get("sensitive"))
+        hit = v.get("sensitive_categories") if isinstance(v.get("sensitive_categories"), dict) else {}
+        for c, why in hit.items():
+            why = [str(t) for t in why] if isinstance(why, list) else [str(why)]
+            if c in SENSITIVE_CATEGORIES:
+                categories.setdefault(c, [])
+                categories[c] += [t for t in why if t not in categories[c]]
+            triggers += [t for t in why if t not in triggers]
+        sensitive |= bool(v.get("sensitive")) or bool(hit)
         triggers += [t for t in v.get("sensitive_triggers", []) if t not in triggers]
 
     reports, chunk = [], []
@@ -618,6 +668,7 @@ def post_verdict():
     blockers = [f for f in register if f["label"] == "blocking" and f["status"] == "open"]
     verdict = {"pr": number, "sha": sha, "blocking": len(blockers), "sensitive": sensitive,
                "triggers": triggers,
+               "categories": {c: categories[c] for c in SENSITIVE_CATEGORIES if c in categories},
                "findings": [{k: f[k] for k in ("id", "check", "title", "where")} for f in blockers],
                "accepted": [f["id"] for f in register if f["status"] == "accepted"],
                "register": register, "last": last}
@@ -638,6 +689,8 @@ def post_verdict():
                f"· {questions(still['question'])}", "",
                f"_This comment is updated by every review. The last was {run}; its "
                f"[full reports]({part_link[1]})._"]
+    if sensitive:
+        summary += ["", sensitive_section(verdict)]
     headings = {"blocking": "Blocking", "should-fix": "Should fix", "question": "Questions for the gatekeeper"}
     for label, heading in headings.items():
         rows = sorted((f for f in register if f["label"] == label),
@@ -665,7 +718,9 @@ def post_verdict():
         comment(repo, number, body)
 
     if verdict["sensitive"]:
-        add_labels(repo, number, [SENSITIVE_LABEL])
+        for c in verdict["categories"]:
+            ensure_label(repo, f"{SENSITIVE_LABEL}:{c}", SENSITIVE_CATEGORIES[c])
+        add_labels(repo, number, [SENSITIVE_LABEL] + [f"{SENSITIVE_LABEL}:{c}" for c in verdict["categories"]])
     else:
         remove_label(repo, number, SENSITIVE_LABEL)
 
