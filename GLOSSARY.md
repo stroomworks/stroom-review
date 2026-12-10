@@ -42,7 +42,7 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 | **Mechanical check** | Gate step 1: checks for known-vulnerable or disallowed dependencies. |
 | **Plan** | Gate step 2: decides between a full review and a re-review, and splits the files into parts. |
 | **Full review** | A PR's first review, covering every changed file. |
-| **Re-review** | A review after a later push. It covers only the commits since the last verdict and re-checks the findings that verdict left open. |
+| **Re-review** | A review after a later push. It covers only the author's changes since the last verdict and re-checks the findings that verdict left open. Upstream changes brought in by merging or rebasing onto staging are left out, because the gate compares the head with the last reviewed commit carried onto the current base. If that commit no longer applies cleanly, the gate reviews everything again but keeps the earlier findings. |
 | **Part** | A chunk of about 6,000 changed lines (at most 10 parts per review), each reviewed in its own Claude run. |
 | **Post verdict / report** | Gate step 4: combines the parts, posts the full reports and updates the summary comment. It also sets the `sensitive` and `in-review` labels. |
 | **Check verdict** | Gate step 5: fails while blocking findings are unresolved and not overridden. |

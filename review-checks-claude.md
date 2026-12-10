@@ -46,7 +46,9 @@ this prompt says which files are yours and where these inputs are:
 - **Every changed file** (`files.txt`): each file the whole PR changes, with
   its number of changed lines.
 - **The diff of your files** (`part-<n>.patch`): their changes against the
-  base, or, in a re-review, against the last reviewed commit.
+  base, or, in a re-review, against the last reviewed commit as it would be
+  on the current base branch. Changes that came from the base branch are not
+  in it.
 - **The upstream issue** (`issue.json`): the upstream repository's issue this work
   is for, taken from the staging branch name `staging/gh-<issue>-<slug>`.
   It may be empty.

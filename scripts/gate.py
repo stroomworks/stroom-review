@@ -3,7 +3,7 @@
 
 Subcommands:
   plan           Before the Claude review: choose a full review or a review of
-                 the commits since the last verdict, and split the files into
+                 the changes since the last verdict, and split the files into
                  parts, one Claude run each.
   post-verdict   After the Claude review: combine the parts, post the report,
                  and label the PR ('in-review' if there are no blocking
@@ -229,15 +229,36 @@ def git(*args):
                           check=True, capture_output=True, text=True).stdout
 
 
-def is_ancestor(old, new):
-    return subprocess.run(["git", "-C", os.environ["SRC"], "merge-base", "--is-ancestor", old, new],
-                          capture_output=True).returncode == 0
+def have_commit(sha):
+    """True if the commit is in the clone, fetching it if needed: after a
+    rebase or force-push, an earlier reviewed commit is on no branch."""
+    def present():
+        return subprocess.run(["git", "-C", os.environ["SRC"], "cat-file", "-e", f"{sha}^{{commit}}"],
+                              capture_output=True).returncode == 0
+    if not present():
+        subprocess.run(["git", "-C", os.environ["SRC"], "fetch", "--quiet", "--no-tags", "origin", sha],
+                       capture_output=True)
+    return present()
 
 
-def changed(rng):
+def carried(reviewed, base, head):
+    """The tree of the reviewed commit carried onto the base branch commit
+    that head is built on, or None if it does not merge cleanly. Diffing it
+    with head gives the author's changes since that review and nothing from
+    the base branch, whether the author merged the base branch in, rebased
+    onto it, or neither."""
+    if not have_commit(reviewed):
+        return None
+    onto = git("merge-base", base, head).strip()
+    r = subprocess.run(["git", "-C", os.environ["SRC"], "merge-tree", "--write-tree", onto, reviewed],
+                       capture_output=True, text=True)
+    return r.stdout.split("\n", 1)[0].strip() if r.returncode == 0 else None
+
+
+def changed(*rng):
     """(path, changed lines) for each file the range changes."""
     files = []
-    for line in git("diff", "--numstat", "--no-renames", rng).splitlines():
+    for line in git("diff", "--numstat", "--no-renames", *rng).splitlines():
         added, deleted, path = line.split("\t", 2)
         lines = 0 if added == "-" else int(added) + int(deleted)
         files.append((path, max(lines, 1)))
@@ -269,12 +290,12 @@ def split(files):
 
 
 def previous_review(repo, number, head, base_ref):
-    """The latest verdict on an earlier commit of this branch, with every
-    finding so far and its status. Open blockers become accepted if the
-    gatekeeper overrode that verdict. None means the head needs a full review."""
+    """The latest verdict on an earlier commit of this PR, with every finding
+    so far and its status. Open blockers become accepted if the gatekeeper
+    overrode that verdict. None means there is no earlier review."""
     found = None
     for verdict, at, _ in verdicts(repo, number):
-        if verdict["sha"] != head and "findings" in verdict and is_ancestor(verdict["sha"], head):
+        if verdict["sha"] != head and "findings" in verdict:
             found = (verdict, at)
     if not found:
         return None
@@ -291,14 +312,20 @@ def previous_review(repo, number, head, base_ref):
             "sensitive": verdict["sensitive"], "triggers": verdict.get("triggers", [])}
 
 
-def run_section(i, n, part, prev, recheck, review, total_files):
+def run_section(i, n, part, prev, full, recheck, review, total_files):
     """The end of the prompt for part i: what to review and where it is."""
-    if prev:
-        mode = (f"Re-review of the commits since `{prev['sha'][:7]}`, the last reviewed commit, "
-                f"part {i} of {n}. Follow **Re-reviews** above.")
+    if not full:
+        mode = (f"Re-review of the changes since `{prev['sha'][:7]}`, the last reviewed commit, "
+                f"part {i} of {n}. The diff leaves out what came from the base branch. "
+                "Follow **Re-reviews** above.")
+    elif prev:
+        mode = (f"Full review, part {i} of {n}. The last reviewed commit, `{prev['sha'][:7]}`, no "
+                "longer applies cleanly to the base branch, so every change is reviewed again. Also "
+                "re-check the earlier findings listed below as in **Re-reviews** step 1, and do not "
+                "report them again as new findings.")
     else:
         mode = f"Full review, part {i} of {n}."
-    others = "other parts, or by earlier reviews" if prev else "other parts"
+    others = "other parts" if full else "other parts, or by earlier reviews"
     s = ["## This run", "", f"**Mode:** {mode}", "",
          f"**Your files:** {len(part)} files, {sum(k for _, k in part)} changed lines. Review only "
          f"these. The PR changes {total_files} files in all; the rest are covered by {others}.", ""]
@@ -309,7 +336,7 @@ def run_section(i, n, part, prev, recheck, review, total_files):
           f"- The diff of your files: {review}/part-{i}.patch",
           f"- Upstream issue: {review}/issue.json",
           "- Source tree at PR head: the current working directory"]
-    if not prev:
+    if full:
         s += ["", "You own checks P1 and P4 for the whole PR: use pr.json, files.txt and the issue."
               if i == 1 else "Skip checks P1 and P4: part 1 covers them for the whole PR."]
     if recheck:
@@ -327,9 +354,11 @@ def plan():
     review = Path(os.environ["REVIEW_DIR"])
 
     prev = previous_review(repo, number, head, base_ref)
-    rng = f"{prev['sha']}..{head}" if prev else f"{base}...{head}"
+    old = carried(prev["sha"], base, head) if prev else None
+    full = old is None
+    rng = [f"{base}...{head}"] if full else [old, head]
     all_files = changed(f"{base}...{head}")
-    parts = split(changed(rng))
+    parts = split(changed(*rng))
     (review / "files.txt").write_text("".join(f"{p}\t{n}\n" for p, n in all_files))
 
     part_of = {path: i for i, part in enumerate(parts, 1) for path, _ in part}
@@ -343,15 +372,16 @@ def plan():
 
     for i, part in enumerate(parts, 1):
         paths = [p for p, _ in part]
-        diff = git("diff", "--no-color", "--no-renames", rng, "--", *paths) if paths else ""
+        diff = git("diff", "--no-color", "--no-renames", *rng, "--", *paths) if paths else ""
         (review / f"part-{i}.patch").write_text(diff)
         (review / f"part-{i}.md").write_text(
-            run_section(i, len(parts), part, prev, recheck[i], review, len(all_files)))
-    (review / "plan.json").write_text(json.dumps({"parts": len(parts), "previous": prev}))
+            run_section(i, len(parts), part, prev, full, recheck[i], review, len(all_files)))
+    (review / "plan.json").write_text(json.dumps({"parts": len(parts), "previous": prev, "full": full}))
 
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         out.write(f"parts={json.dumps(list(range(1, len(parts) + 1)))}\n")
-    kind = f"re-review since {prev['sha'][:7]}" if prev else "full review"
+    kind = (f"re-review since {prev['sha'][:7]}" if not full
+            else f"full review (since {prev['sha'][:7]} does not apply cleanly)" if prev else "full review")
     print(f"{kind}: {len(parts)} part(s): " + ", ".join(
         f"{len(p)} files/{sum(k for _, k in p)} lines" for p in parts))
 
@@ -526,7 +556,7 @@ def post_verdict():
     review = Path(os.environ["REVIEW_DIR"])
 
     planned = json.loads((review / "plan.json").read_text())
-    prev, n = planned["previous"], planned["parts"]
+    prev, n, full = planned["previous"], planned["parts"], planned.get("full", not planned["previous"])
     results = {i: part_result(review / "results", i) for i in range(1, n + 1)}
     missing = [str(i) for i, r in results.items() if r is None]
     if missing:
@@ -602,7 +632,7 @@ def post_verdict():
 
     still = {label: sum(1 for f in register if f["label"] == label and f["status"] == "open")
              for label in LETTERS}
-    run = (f"a re-review of the commits since `{prev['sha'][:7]}`" if prev else "a full review") \
+    run = (f"a re-review of the changes since `{prev['sha'][:7]}`" if not full else "a full review") \
         + f" of `{sha[:7]}` in {n} part(s)"
     summary = [f"## Automated review: {still['blocking']} blocking · {still['should-fix']} should fix "
                f"· {questions(still['question'])}", "",

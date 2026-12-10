@@ -46,8 +46,11 @@ jobs:
 
   # 2. Plan the Claude review. A PR's first review covers every changed file,
   #    split into parts of about 6,000 changed lines with one Claude run each.
-  #    Each later push reviews only the commits since the last verdict, and
-  #    re-checks the blockers that verdict left open.
+  #    Each later push reviews only the author's changes since the last
+  #    verdict, leaving out anything that came from the base branch by a merge
+  #    or rebase, and re-checks the blockers that verdict left open. If the
+  #    last reviewed commit no longer applies cleanly to the base, it reviews
+  #    everything again and still re-checks the earlier findings.
   ai-plan:
     # This file is also an ordinary workflow here, where there is nothing to gate.
     if: github.event_name == 'pull_request' && github.repository != 'stroomworks/stroom-review'
