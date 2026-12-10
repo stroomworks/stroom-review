@@ -12,9 +12,9 @@ workflows, `scripts/gate.py`, the rulesets and
 | **Fork** | `stroomworks/stroom`, the Stroomworks copy of upstream, where the work happens. |
 | **stroom-review** | This repo. It holds the gate's workflows, script, rulesets and review prompt. |
 | **Mirror branches** | `master` and the release branches (e.g. `7.13`) in the fork. `sync-upstream` keeps them identical to upstream every day, and only the bot may change them. |
-| **Staging branch** | `staging/gh-<issue>-<slug>`, one per piece of work, created from a mirror branch. Work PRs merge into it, and when the work is finished someone opens the PR from it to upstream. |
+| **Staging branch** | `staging/<target>/gh-<issue>-<slug>`, e.g. `staging/master/gh-5092-pathways`, one per piece of work, created from the target mirror branch. Work PRs merge into it, and when the work is finished someone opens the PR from it to upstream. |
 | **Work branch** | Any branch an author works on and opens a PR from into a staging branch. There's no naming rule, and commits don't need to be signed. |
-| **Target** | The upstream branch a piece of work is aimed at: `master` or a release branch. |
+| **Target** | The upstream branch a piece of work is aimed at: `master` or a release branch. It's part of the staging branch name, so the staging branch says which mirror branch it follows and where its final PR goes. |
 | **Slug** | The short name in the staging branch name, e.g. `quarantine-store`. |
 
 ## People and roles

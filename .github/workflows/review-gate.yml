@@ -93,7 +93,8 @@ jobs:
           gh pr view "$PR_NUMBER" --repo "$REPO" \
             --json number,title,body,author,baseRefName,headRefOid,files,additions,deletions,commits,url \
             > review/pr.json
-          issue=$(sed -nE 's#^staging/gh-([0-9]+)-.*#\1#p' <<<"$BASE_REF")
+          # staging/<target>/gh-<issue>-<slug>, or the older staging/gh-<issue>-<slug>
+          issue=$(sed -nE 's#^staging/([^/]+/)?gh-([0-9]+)-.*#\2#p' <<<"$BASE_REF")
           if [ -n "$issue" ]; then
             gh issue view "$issue" --repo "$UPSTREAM_REPO" --json number,title,body,url,comments \
               > review/issue.json || echo '{}' > review/issue.json

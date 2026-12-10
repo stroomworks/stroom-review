@@ -1,5 +1,7 @@
 # Start a piece of work: sync the target branch from upstream and create the
-# protected staging branch from it.
+# protected staging branch from it, named staging/<target>/gh-<issue>-<slug>.
+# The target in the name says which mirror branch the work follows and where
+# its final PR goes.
 #
 # Run from the Actions tab of stroomworks/stroom-review.
 # Uses the stroomworks-bot GitHub App, which is the only actor allowed to
@@ -41,7 +43,7 @@ jobs:
           [[ "$ISSUE" =~ ^[0-9]+$ ]] || { echo "::error::Issue must be a number"; exit 1; }
           [[ "$SLUG" =~ ^[a-z0-9][a-z0-9-]{1,40}$ ]] || { echo "::error::Bad slug"; exit 1; }
           [[ "$TARGET" =~ ^(master|[0-9]+\.[0-9]+)$ ]] || { echo "::error::Bad target"; exit 1; }
-          echo "BRANCH=staging/gh-$ISSUE-$SLUG" >> "$GITHUB_ENV"
+          echo "BRANCH=staging/$TARGET/gh-$ISSUE-$SLUG" >> "$GITHUB_ENV"
 
       - name: Bot token
         id: app

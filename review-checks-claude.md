@@ -51,7 +51,7 @@ this prompt says which files are yours and where these inputs are:
   on the current base branch. Changes that came from the base branch are not
   in it.
 - **The upstream issue** (`issue.json`): the upstream repository's issue this work
-  is for, taken from the staging branch name `staging/gh-<issue>-<slug>`.
+  is for, taken from the staging branch name `staging/<target>/gh-<issue>-<slug>`.
   It may be empty.
 - **The source tree at the PR head:** your working directory. Use Read, Grep
   and Glob to see surrounding code, callers, sibling implementations and
