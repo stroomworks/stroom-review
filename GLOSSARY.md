@@ -99,5 +99,5 @@ workflows, `scripts/gate.py`, the rulesets and
 | --- | --- |
 | **mirror** | Locks the mirror branches against creation, update, deletion and force-push. |
 | **staging-lifecycle** | Only the bot can create or delete `staging/**` branches. |
-| **staging-protection** | Merges into `staging/**` need a PR with 1 approval. New pushes dismiss earlier approvals, and the last push must be approved. All review threads must be resolved and only squash merges are allowed. It also requires the review-gate workflow and CodeQL. |
+| **staging-protection** | Merges into `staging/**` need a PR with 1 approval. New pushes dismiss earlier approvals, and the last push must be approved. All review threads must be resolved. PRs merge with a merge commit, so the author's commits are kept as they are on staging. Squashing, if any, happens when upstream merges the final PR, which is outside this process. It also requires the review-gate workflow and CodeQL. |
 | **stroom-review-main** | Changes to this repo need 2 approvals, including a code-owner review. |
