@@ -6,8 +6,8 @@ Subcommands:
                  the commits since the last verdict, and split the files into
                  parts, one Claude run each.
   post-verdict   After the Claude review: combine the parts, post the report,
-                 label the PR and request the gatekeeper if there are no
-                 blocking findings.
+                 and label the PR ('in-review' if there are no blocking
+                 findings).
   check-verdict  Fail unless the Claude verdict for the head commit has no
                  blocking findings, or the gatekeeper has overridden it.
   final-gate     Run in the merge queue: every condition for merging.
@@ -472,7 +472,7 @@ def findings_table(repo, rows):
 
 def post_verdict():
     repo, number = os.environ["REPO"], int(os.environ["PR_NUMBER"])
-    sha, base_ref = os.environ["HEAD_SHA"], os.environ["BASE_REF"]
+    sha = os.environ["HEAD_SHA"]
     action = os.environ.get("EVENT_ACTION", "")
     review = Path(os.environ["REVIEW_DIR"])
 
@@ -591,15 +591,6 @@ def post_verdict():
         remove_label(repo, number, SENSITIVE_LABEL)
 
     if verdict["blocking"] == 0:
-        author = pr["user"]["login"]
-        reviewers = []
-        gk = gatekeeper_for(base_ref)
-        if gk and gk != author:
-            reviewers.append(gk)
-        if verdict["sensitive"]:
-            reviewers += [u for u in roster()["security_reviewers"] if u not in (author, gk)]
-        if reviewers:
-            api("POST", f"repos/{repo}/pulls/{number}/requested_reviewers", {"reviewers": reviewers})
         add_labels(repo, number, [IN_REVIEW_LABEL])
 
 

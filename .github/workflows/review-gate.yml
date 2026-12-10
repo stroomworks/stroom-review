@@ -195,8 +195,8 @@ jobs:
           retention-days: 30
 
   # 4. Combine the parts: post their full reports, update the one summary
-  #    comment that lists every finding with the signed verdict, and request
-  #    the gatekeeper if nothing is blocking.
+  #    comment that lists every finding with the signed verdict, and label
+  #    the PR in-review if nothing is blocking.
   ai-report:
     needs: [ai-plan, ai-review]
     if: ${{ !cancelled() && needs.ai-plan.result == 'success' }}
@@ -233,7 +233,7 @@ jobs:
           pattern: result-part-*
           path: review/results
 
-      - name: Post report and request reviewers
+      - name: Post report
         env:
           ROSTER: ${{ github.workspace }}/gate/roster.json
         run: python3 gate/scripts/gate.py post-verdict
