@@ -266,8 +266,7 @@ jobs:
       - run: python3 gate/scripts/gate.py check-verdict
 
   # 6. Final gate, in the merge queue: the gatekeeper (not a contributor) has
-  #    approved the exact head commit, the verdict is clean or overridden, and
-  #    Sensitive changes have a security approval.
+  #    approved the exact head commit, and the verdict is clean or overridden.
   final-gate:
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest

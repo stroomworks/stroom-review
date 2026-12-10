@@ -22,10 +22,9 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 | Term | Meaning |
 | --- | --- |
 | **Author** | The person doing the work. They open work PRs into the staging branch. |
-| **Contributor** | Anyone who opened, authored or committed any part of a PR. A contributor can't be the gatekeeper for that PR or count as its security approver. |
+| **Contributor** | Anyone who opened, authored or committed any part of a PR. A contributor can't be the gatekeeper for that PR. |
 | **Gatekeeper** | The person who must approve every work PR into a staging branch. They're assigned to the work item, and the gate never picks the author. They can also override blocking findings and manage follow-ups. |
-| **Security reviewers** | The people listed under `security_reviewers` in `roster.json`. A sensitive PR needs an approval from one of them, and that person can't be the gatekeeper or a contributor. |
-| **Roster** | `roster.json`, which lists the people eligible to be gatekeepers or security reviewers. |
+| **Roster** | `roster.json`, which lists the people eligible to be gatekeepers. |
 | **Rota / pick-gatekeeper** | How a gatekeeper is chosen: the person on the roster with the fewest open work items, never the author. Ties go to whoever comes first in the roster. |
 | **Integrators** | The `@stroomworks/integrators` team. They're code owners of stroom-review itself. |
 | **stroomworks-bot** | The GitHub App that alone can create or delete staging branches and update mirror branches. It also opens work items. |
@@ -46,7 +45,7 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 | **Part** | A chunk of about 6,000 changed lines (at most 10 parts per review), each reviewed in its own Claude run. |
 | **Post verdict / report** | Gate step 4: combines the parts, posts the full reports and updates the summary comment. It also sets the `sensitive` and `in-review` labels. |
 | **Check verdict** | Gate step 5: fails while blocking findings are unresolved and not overridden. |
-| **Final gate** | Gate step 6, run in the merge queue. It checks that the gatekeeper approved the exact head commit, that the verdict is clean or overridden, and that a sensitive change has a security approval. |
+| **Final gate** | Gate step 6, run in the merge queue. It checks that the gatekeeper approved the exact head commit and that the verdict is clean or overridden. |
 | **Merge queue** | The required route for merging into staging branches (squash, one PR at a time). This is where the final gate runs. |
 
 ## Verdicts and findings
@@ -75,7 +74,7 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 
 | Term | Meaning |
 | --- | --- |
-| **Sensitive** | A change that touches auth, endpoints, data deletion or migration, queries, untrusted input, files or processes, crypto, serialisation, AI/LLM, dependencies or CI. It gets the `sensitive` label and needs a security approval. |
+| **Sensitive** | A change that touches auth, endpoints, data deletion or migration, queries, untrusted input, files or processes, crypto, serialisation, AI/LLM, dependencies or CI. It gets the `sensitive` label so the gatekeeper knows to give it a closer look, and its summary lists the triggers. It needs no extra approval. Once a PR is sensitive, it stays sensitive. |
 | **Sensitive triggers** | The specific categories above that a change hit. |
 | **File classes** | Each file is classed as Sensitive, Core, Tests, Mechanical or Docs, which decides how closely the reviewer reads it. Mechanical files are only sampled. |
 | **Intent** | What the upstream issue asks for, written from the issue rather than the PR description. |
@@ -87,7 +86,7 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 | --- | --- |
 | `work-item` | Marks a work-item issue. |
 | `in-review` | No open blockers, so the PR is ready for human review. |
-| `sensitive` | The change needs a security approval. |
+| `sensitive` | The change touches a sensitive area and deserves a closer human review. |
 | `ai-review:accepted` | The gatekeeper's override of the blocking findings. |
 
 ## Rulesets

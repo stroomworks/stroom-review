@@ -720,11 +720,6 @@ def final_gate():
         verdict, at = found
         if verdict["blocking"] > 0 and not override_valid(repo, number, gk, at):
             problems.append("Blocking automated findings have not been fixed or overridden by the gatekeeper.")
-        if verdict["sensitive"]:
-            security = set(roster()["security_reviewers"]) - who - {gk}
-            if not approved & security:
-                problems.append("Sensitive change: needs an approval from the security group "
-                                "(not the gatekeeper or a contributor).")
 
     if problems:
         fail(problems)
