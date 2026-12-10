@@ -103,10 +103,26 @@ def get_all(path):
 
 # --- Shared lookups ----------------------------------------------------------
 
+def pr_commits(repo, number, pr):
+    """Every commit in the PR. The pull request commits API stops at 250, so
+    page through the compare API instead, which has no such limit. A PR from
+    another repository falls back to the capped list."""
+    if pr["head"]["repo"] and pr["head"]["repo"]["full_name"] != repo:
+        return get_all(f"repos/{repo}/pulls/{number}/commits")
+    rng = f"{pr['base']['sha']}...{pr['head']['sha']}"
+    commits, page = [], 1
+    while True:
+        result = get(f"repos/{repo}/compare/{rng}?per_page=100&page={page}")
+        commits += result["commits"]
+        if not result["commits"] or len(commits) >= result["total_commits"]:
+            return commits
+        page += 1
+
+
 def contributors(repo, number, pr):
     """Everyone who opened, authored or committed any part of the PR."""
     people = {pr["user"]["login"]}
-    for c in get_all(f"repos/{repo}/pulls/{number}/commits"):
+    for c in pr_commits(repo, number, pr):
         if c.get("author"):
             people.add(c["author"]["login"])
         if c.get("committer") and c["committer"]["login"] != "web-flow":
