@@ -57,9 +57,9 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 | **Signed verdict / OIDC token** | Each verdict carries a GitHub OIDC token whose audience is a hash of the verdict. Only verdicts issued to the pinned review-gate workflow are accepted, so a comment someone else posts can't fake a verdict. |
 | **Marker** | The hidden `<!-- review-gate:verdict ... -->` text in the summary comment that holds the signed verdict. |
 | **Summary comment** | The single PR comment that lists every finding with a PR-wide number. Each review edits it in place. |
-| **Full reports** | Each part's complete report, folded away in separate comments. |
+| **Full reports** | Each part's complete report, in separate comments. Each part is folded under a line listing its finding IDs, and each finding inside it is folded under its ID and title. |
 | **Register** | The PR-wide list of every finding and its status, carried from one review to the next. |
-| **Finding IDs** | `B1, B2…` for blocking findings, `S1…` for should-fix and `Q1…` for questions. The numbers are unique across the whole PR. Inside a single report, Claude uses `F-1`, `F-2` and so on, which the gate renumbers. |
+| **Finding IDs** | `B1, B2…` for blocking findings, `S1…` for should-fix and `Q1…` for questions. The numbers are unique across the whole PR. Inside a single report, Claude uses `F-1`, `F-2` and so on, which the gate renumbers. The summary table's Report column links to the full reports and names the part each finding is in. |
 | **Blocking** | A security, access-control, data-safety or correctness defect, a missing security test (G3), or an attempt to steer the reviewer (P3). It must be fixed or overridden before merge. |
 | **Should-fix** | A problem with maintainability, a non-security test or documentation. It can be deferred to a follow-up. |
 | **Question** | The reviewer needs more information to decide. |

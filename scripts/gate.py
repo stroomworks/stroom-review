@@ -22,6 +22,7 @@ audience is the hash of the verdict. Only verdicts whose token was issued to
 the pinned review-gate workflow in stroom-review are accepted.
 """
 import hashlib
+import html
 import json
 import os
 import re
@@ -436,13 +437,60 @@ def label_of(f):
     return label if label in LETTERS else None
 
 
-def part_body(i, n, report, ids, counts):
+FINDING_HEAD = re.compile(r"^\*\*\[([^\]]+)\]\s*(.+?)\*\*\s*$")
+
+
+def summary_html(text):
+    """Markdown title text as HTML for a <summary>, which GitHub does not
+    render as Markdown."""
+    return re.sub(r"`([^`]+)`", r"<code>\1</code>", html.escape(text, quote=False))
+
+
+def fold_findings(text):
+    """Fold each finding of a report under its own heading line, e.g.
+    "S11 · should-fix · C3 · title". A finding runs from its bold
+    "**[ID] ...**" line to the next finding, heading or the end, and code
+    fences inside it are kept whole."""
+    out, block, fence = [], None, None
+
+    def close():
+        if block:
+            head, body = block
+            out.extend([f"<details><summary><b>{html.escape(head[0])}</b> · {summary_html(head[1])}</summary>",
+                        "", *"\n".join(body).strip("\n").split("\n"), "", "</details>", ""])
+
+    for line in text.split("\n"):
+        stripped = line.lstrip()
+        if fence:
+            if stripped.startswith(fence):
+                fence = None
+        elif stripped.startswith(("```", "~~~")):
+            fence = stripped[:3]
+        else:
+            m = FINDING_HEAD.match(line)
+            if m or re.match(r"#{1,6} ", line):
+                close()
+                block = ((m.group(1), m.group(2)), []) if m else None
+                if m:
+                    continue
+        if block:
+            block[1].append(line)
+        else:
+            out.append(line)
+    close()
+    return "\n".join(out).strip()
+
+
+def part_body(i, n, report, ids, found):
     """Part i's report, folded, with its own finding numbers replaced by the
-    PR-wide ones."""
+    PR-wide ones. The part's heading line lists those numbers, and each
+    finding is folded on its own."""
     text = re.sub(JSON_BLOCK, "", report, flags=re.S).strip()
     text = re.sub(r"^#{2,3} ", "#### ", text, flags=re.M)
-    text = re.sub(r"\[(F-\d+)\]", lambda m: f"[{ids.get(m.group(1), m.group(1))}]", text)
-    return f"<details><summary>Part {i} of {n}: {counts}</summary>\n\n{text}\n\n</details>"
+    text = re.sub(r"\bF-\d+\b", lambda m: ids.get(m.group(0), m.group(0)), text)
+    listed = ", ".join(f["id"] for f in found)
+    head = f"Part {i} of {n}: {counts_text(found)}" + (f" · {listed}" if listed else "")
+    return f"<details><summary>{head}</summary>\n\n{fold_findings(text)}\n\n</details>"
 
 
 def counts_text(found):
@@ -465,7 +513,8 @@ def findings_table(repo, rows):
         path, _, line = f["where"].partition(":")
         url = f"https://github.com/{repo}/blob/{f['sha']}/{path}" + (f"#L{line}" if line.isdigit() else "")
         where = f"[`{path.rsplit('/', 1)[-1]}{':' + line if line else ''}`]({url})" if path else ""
-        report = f"[`{f['sha'][:7]}`]({f['link']})" if f.get("link") else f"`{f['sha'][:7]}`"
+        label = f"`{f['sha'][:7]}`" + (f" · part {f['report_part']}" if f.get("report_part") else "")
+        report = f"[{label}]({f['link']})" if f.get("link") else label
         out.append(f"| **{f['id']}** | {status} | {f['check']} | {title} | {where} | {report} |")
     return out
 
@@ -510,7 +559,7 @@ def post_verdict():
             last[letter] += 1
             new = {"id": f"{letter}{last[letter]}", "label": label_of(f), "check": str(f.get("check", "")),
                    "title": str(f.get("title") or "not listed; see the report"),
-                   "where": str(f.get("where", "")), "sha": sha, "status": "open"}
+                   "where": str(f.get("where", "")), "sha": sha, "status": "open", "report_part": i}
             if f.get("ref"):
                 ids[i][str(f["ref"])] = new["id"]
             found[i].append(new)
@@ -519,7 +568,7 @@ def post_verdict():
 
     reports, chunk = [], []
     for i, (report, _, _) in results.items():
-        text = part_body(i, n, report, ids[i], counts_text(found[i]))
+        text = part_body(i, n, report, ids[i], found[i])
         if chunk and len("\n\n".join(chunk + [text])) > MAX_COMMENT:
             reports.append(chunk)
             chunk = []
