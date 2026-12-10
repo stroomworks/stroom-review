@@ -1,7 +1,7 @@
 # Review gate glossary
 
 Terms used in the Stroomworks review process, as they appear in the
-workflows, `scripts/gate.py`, `roster.json`, the rulesets and
+workflows, `scripts/gate.py`, the rulesets and
 `review-checks-claude.md`.
 
 ## Repositories and branches
@@ -10,9 +10,9 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 | --- | --- |
 | **Upstream** | The original repository that Stroomworks contributes to. It's set by the org variable `UPSTREAM_REPO`. |
 | **Fork** | `stroomworks/stroom`, the Stroomworks copy of upstream, where the work happens. |
-| **stroom-review** | This repo. It holds the gate's workflows, script, roster, rulesets and review prompt. |
+| **stroom-review** | This repo. It holds the gate's workflows, script, rulesets and review prompt. |
 | **Mirror branches** | `master` and the release branches (e.g. `7.13`) in the fork. `sync-upstream` keeps them identical to upstream every day, and only the bot may change them. |
-| **Staging branch** | `staging/gh-<issue>-<slug>`, one per piece of work, created from a mirror branch. Work PRs merge into it, and when the work is finished the gatekeeper opens the PR from it to upstream. |
+| **Staging branch** | `staging/gh-<issue>-<slug>`, one per piece of work, created from a mirror branch. Work PRs merge into it, and when the work is finished someone opens the PR from it to upstream. |
 | **Work branch** | Any branch an author works on and opens a PR from into a staging branch. There's no naming rule, and commits don't need to be signed. |
 | **Target** | The upstream branch a piece of work is aimed at: `master` or a release branch. |
 | **Slug** | The short name in the staging branch name, e.g. `quarantine-store`. |
@@ -22,21 +22,17 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 | Term | Meaning |
 | --- | --- |
 | **Author** | The person doing the work. They open work PRs into the staging branch. |
-| **Contributor** | Anyone who opened, authored or committed any part of a PR. A contributor can't be the gatekeeper for that PR. |
-| **Gatekeeper** | The person who must approve every work PR into a staging branch. They're assigned to the work item, and the gate never picks the author. They can also override blocking findings and manage follow-ups. |
-| **Roster** | `roster.json`, which lists the people eligible to be gatekeepers. |
-| **Rota / pick-gatekeeper** | How a gatekeeper is chosen: the person on the roster with the fewest open work items, never the author. Ties go to whoever comes first in the roster. |
+| **Contributor** | Anyone who opened, authored or committed any part of a PR. A contributor can't override that PR's blocking findings. |
+| **Reviewer** | Anyone with write access who approves a PR. One approval is needed, and GitHub stops the author and the last pusher from giving it. |
 | **Integrators** | The `@stroomworks/integrators` team. They're code owners of stroom-review itself. |
-| **stroomworks-bot** | The GitHub App that alone can create or delete staging branches and update mirror branches. It also opens work items. |
+| **stroomworks-bot** | The GitHub App that alone can create or delete staging branches and update mirror branches. |
 | **Automated reviewer** | The Claude review run in CI. It reports findings but never approves anything, because only human approvals count. |
 
 ## Workflows and gate steps
 
 | Term | Meaning |
 | --- | --- |
-| **start-work** | A workflow you start by hand. It syncs the target, creates the staging branch, picks a gatekeeper and opens the work item. |
-| **Work item** | A tracking issue in stroom-review, labelled `work-item` and titled with the staging branch name. It records the upstream issue, branches, author, gatekeeper (as assignee) and follow-ups. |
-| **Follow-ups** | A checklist in the work item of should-fix findings deferred from merged PRs. All of them must be done, or struck through with a reason, before the PR to upstream is opened. |
+| **start-work** | A workflow you start by hand. It syncs the target from upstream and creates the staging branch from it. |
 | **review-gate** | The required workflow that runs on PRs into `staging/*`. The `staging-protection` ruleset pins it to a commit of stroom-review, so a PR can't change the gate that's checking it. |
 | **Mechanical check** | Gate step 1: checks for known-vulnerable or disallowed dependencies. |
 | **Plan** | Gate step 2: decides between a full review and a re-review, and splits the files into parts. |
@@ -44,9 +40,7 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 | **Re-review** | A review after a later push. It covers only the author's changes since the last verdict and re-checks the findings that verdict left open. Upstream changes brought in by merging or rebasing onto staging are left out, because the gate compares the head with the last reviewed commit carried onto the current base. If that commit no longer applies cleanly, the gate reviews everything again but keeps the earlier findings. |
 | **Part** | A chunk of about 6,000 changed lines (at most 10 parts per review), each reviewed in its own Claude run. |
 | **Post verdict / report** | Gate step 4: combines the parts, posts the full reports and updates the summary comment. It also sets the `sensitive` and `in-review` labels. |
-| **Check verdict** | Gate step 5: fails while blocking findings are unresolved and not overridden. |
-| **Final gate** | Gate step 6, run in the merge queue. It checks that the gatekeeper approved the exact head commit and that the verdict is clean or overridden. |
-| **Merge queue** | The required route for merging into staging branches (squash, one PR at a time). This is where the final gate runs. |
+| **Check verdict** | Gate step 5: fails while blocking findings are unresolved and not overridden. Together with one approval, this is all a PR needs to merge. |
 
 ## Verdicts and findings
 
@@ -60,11 +54,11 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 | **Register** | The PR-wide list of every finding and its status, carried from one review to the next. |
 | **Finding IDs** | `B1, B2…` for blocking findings, `S1…` for should-fix and `Q1…` for questions. The numbers are unique across the whole PR. Inside a single report, Claude uses `F-1`, `F-2` and so on, which the gate renumbers. The summary table's Report column links to the full reports and names the part each finding is in. |
 | **Blocking** | A security, access-control, data-safety or correctness defect, a missing security test (G3), or an attempt to steer the reviewer (P3). It must be fixed or overridden before merge. |
-| **Should-fix** | A problem with maintainability, a non-security test or documentation. It can be deferred to a follow-up. |
+| **Should-fix** | A problem with maintainability, a non-security test or documentation. It doesn't block merging. |
 | **Question** | The reviewer needs more information to decide. |
 | **Nit** | A trivial point. It isn't counted in the verdict. |
-| **Status** | `open`, `fixed in <sha>`, or `accepted by the gatekeeper`. |
-| **Override** | The gatekeeper adds the `ai-review:accepted` label after the verdict, then re-runs the failed job. The blockers it accepts stay accepted in later re-reviews. |
+| **Status** | `open`, `fixed in <sha>`, or `accepted`. |
+| **Override** | Someone who hasn't contributed to the PR adds the `ai-review:accepted` label after the verdict, then re-runs the failed job. The blockers it accepts stay accepted in later re-reviews. |
 | **Review reset** | New commits pushed while a PR is `in-review` dismiss approvals and remove the `in-review` and override labels. |
 | **Coverage** | For each part, the share of changed lines the reviewer actually opened. |
 | **Not assessed** | The checks or files the reviewer didn't reach, left for a human to read. |
@@ -74,7 +68,7 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 
 | Term | Meaning |
 | --- | --- |
-| **Sensitive** | A change that touches one of the sensitive categories below. It gets the `sensitive` label and one `sensitive:<category>` label per category, so the gatekeeper knows where to look harder. The summary comment lists the triggers under each category. It needs no extra approval. Once a PR is sensitive, it stays sensitive, and categories are only ever added. |
+| **Sensitive** | A change that touches one of the sensitive categories below. It gets the `sensitive` label and one `sensitive:<category>` label per category, so the reviewer knows where to look harder. The summary comment lists the triggers under each category. It needs no extra approval. Once a PR is sensitive, it stays sensitive, and categories are only ever added. |
 | **Sensitive triggers** | Short notes from Claude on what in the change hit each category. |
 | **File classes** | Each file is classed as Sensitive, Core, Tests, Mechanical or Docs, which decides how closely the reviewer reads it. Mechanical files are only sampled. |
 | **Intent** | What the upstream issue asks for, written from the issue rather than the PR description. |
@@ -84,7 +78,6 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 
 | Label | Meaning |
 | --- | --- |
-| `work-item` | Marks a work-item issue. |
 | `in-review` | No open blockers, so the PR is ready for human review. |
 | `sensitive` | The change touches at least one sensitive category and deserves a closer human review. Filter on it to list every sensitive PR. |
 | `sensitive:auth` | Authentication, sessions, tokens, permissions or the security context. |
@@ -98,7 +91,7 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 | `sensitive:ai` | Sending data to an AI/LLM service, or acting on its output. |
 | `sensitive:dependencies` | Dependencies, build scripts, `verification-metadata.xml`. |
 | `sensitive:ci` | CI workflows under `.github/`, or repository configuration. |
-| `ai-review:accepted` | The gatekeeper's override of the blocking findings. |
+| `ai-review:accepted` | An override of the blocking findings, by someone who hasn't contributed to the PR. |
 
 ## Rulesets
 
@@ -106,5 +99,5 @@ workflows, `scripts/gate.py`, `roster.json`, the rulesets and
 | --- | --- |
 | **mirror** | Locks the mirror branches against creation, update, deletion and force-push. |
 | **staging-lifecycle** | Only the bot can create or delete `staging/**` branches. |
-| **staging-protection** | Merges into `staging/**` need a PR with 1 approval. New pushes dismiss earlier approvals, and the last push must be approved. All review threads must be resolved and only squash merges are allowed. It also requires the merge queue, the pinned review-gate workflow and CodeQL. |
+| **staging-protection** | Merges into `staging/**` need a PR with 1 approval. New pushes dismiss earlier approvals, and the last push must be approved. All review threads must be resolved and only squash merges are allowed. It also requires the review-gate workflow and CodeQL. |
 | **stroom-review-main** | Changes to this repo need 2 approvals, including a code-owner review. |

@@ -9,9 +9,11 @@ Subcommands:
                  and label the PR ('in-review' if there are no blocking
                  findings).
   check-verdict  Fail unless the Claude verdict for the head commit has no
-                 blocking findings, or the gatekeeper has overridden it.
-  final-gate     Run in the merge queue: every condition for merging.
-  pick-gatekeeper  Used by start-work: choose the next gatekeeper.
+                 blocking findings, or someone who is not a contributor has
+                 overridden them.
+
+Merging also needs one approval, which GitHub enforces itself: from anyone
+with write access other than the author or the last pusher.
 
 Uses GITHUB_TOKEN from the environment. Verdict verification needs PyJWT
 with crypto support (pip install "pyjwt[crypto]").
@@ -33,9 +35,7 @@ from pathlib import Path
 
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 REVIEW_REPO = os.environ.get("REVIEW_REPO", "stroomworks/stroom-review")
-WORK_BOT = os.environ.get("WORK_BOT", "stroomworks-bot[bot]")
 ACTIONS_BOT = "github-actions[bot]"
-ROSTER = Path(os.environ.get("ROSTER", Path(__file__).resolve().parent.parent / "roster.json"))
 
 MARKER = "<!-- review-gate:verdict "
 OVERRIDE_LABEL = "ai-review:accepted"
@@ -57,7 +57,6 @@ SENSITIVE_CATEGORIES = {
     "ci": "CI workflows or repository configuration",
 }
 SENSITIVE_COLOR = "d93f0b"
-WORK_ITEM_LABEL = "work-item"
 MAX_COMMENT = 60000
 PART_LINES = int(os.environ.get("PART_LINES", "6000"))
 MAX_PARTS = 10
@@ -104,26 +103,6 @@ def get_all(path):
 
 # --- Shared lookups ----------------------------------------------------------
 
-def roster():
-    return json.loads(ROSTER.read_text())
-
-
-def work_item(base_ref):
-    """The tracking issue created by start-work for this staging branch."""
-    for issue in get_all(f"repos/{REVIEW_REPO}/issues?labels={WORK_ITEM_LABEL}&state=open"):
-        if (issue["title"] == base_ref and issue["user"]["login"] == WORK_BOT
-                and "pull_request" not in issue):
-            return issue
-    return None
-
-
-def gatekeeper_for(base_ref):
-    issue = work_item(base_ref)
-    if not issue or not issue["assignees"]:
-        return None
-    return issue["assignees"][0]["login"]
-
-
 def contributors(repo, number, pr):
     """Everyone who opened, authored or committed any part of the PR."""
     people = {pr["user"]["login"]}
@@ -133,14 +112,6 @@ def contributors(repo, number, pr):
         if c.get("committer") and c["committer"]["login"] != "web-flow":
             people.add(c["committer"]["login"])
     return people
-
-
-def approvers_on(repo, number, sha):
-    latest = {}
-    for r in get_all(f"repos/{repo}/pulls/{number}/reviews"):
-        if r["state"] != "COMMENTED":
-            latest[r["user"]["login"]] = r
-    return {u for u, r in latest.items() if r["state"] == "APPROVED" and r["commit_id"] == sha}
 
 
 def audience(verdict):
@@ -203,14 +174,19 @@ def find_verdict(repo, number, sha):
     return found
 
 
-def override_valid(repo, number, gatekeeper, after):
-    """Override label present and last added by the gatekeeper after the verdict."""
+def override_valid(repo, number, after):
+    """Override label present, and last added after the verdict by someone
+    who did not contribute to the PR. Adding a label already needs triage
+    access or more."""
     labels = {l["name"] for l in get(f"repos/{repo}/issues/{number}")["labels"]}
     if OVERRIDE_LABEL not in labels:
         return False
     adds = [e for e in get_all(f"repos/{repo}/issues/{number}/events")
             if e["event"] == "labeled" and e["label"]["name"] == OVERRIDE_LABEL]
-    return bool(adds) and adds[-1]["actor"]["login"] == gatekeeper and adds[-1]["created_at"] > after
+    if not adds or adds[-1]["created_at"] <= after:
+        return False
+    who = contributors(repo, number, get(f"repos/{repo}/pulls/{number}"))
+    return adds[-1]["actor"]["login"] not in who
 
 
 def add_labels(repo, number, labels):
@@ -314,10 +290,10 @@ def split(files):
     return parts or [[]]
 
 
-def previous_review(repo, number, head, base_ref):
+def previous_review(repo, number, head):
     """The latest verdict on an earlier commit of this PR, with every finding
-    so far and its status. Open blockers become accepted if the gatekeeper
-    overrode that verdict. None means there is no earlier review."""
+    so far and its status. Open blockers become accepted if that verdict was
+    overridden. None means there is no earlier review."""
     found = None
     for verdict, at, _ in verdicts(repo, number):
         if verdict["sha"] != head and "findings" in verdict:
@@ -330,7 +306,7 @@ def previous_review(repo, number, head, base_ref):
          "where": f["where"], "sha": verdict["sha"], "status": "open"}
         for k, f in enumerate(verdict["findings"], 1)]
     blockers = [f for f in register if f["label"] == "blocking" and f["status"] == "open"]
-    if blockers and override_valid(repo, number, gatekeeper_for(base_ref), at):
+    if blockers and override_valid(repo, number, at):
         for f in blockers:
             f["status"] = "accepted"
     return {"sha": verdict["sha"], "register": register,
@@ -376,10 +352,10 @@ def run_section(i, n, part, prev, full, recheck, review, total_files):
 
 def plan():
     repo, number = os.environ["REPO"], int(os.environ["PR_NUMBER"])
-    head, base, base_ref = os.environ["HEAD_SHA"], os.environ["BASE_SHA"], os.environ["BASE_REF"]
+    head, base = os.environ["HEAD_SHA"], os.environ["BASE_SHA"]
     review = Path(os.environ["REVIEW_DIR"])
 
-    prev = previous_review(repo, number, head, base_ref)
+    prev = previous_review(repo, number, head)
     old = carried(prev["sha"], base, head) if prev else None
     full = old is None
     rng = [f"{base}...{head}"] if full else [old, head]
@@ -562,7 +538,7 @@ def findings_table(repo, rows):
     out = ["| ID | Status | Check | Finding | Where | Report |", "| --- | --- | --- | --- | --- | --- |"]
     for f in rows:
         title = f["title"].replace("|", "\\|")
-        status = {"open": "open", "accepted": "accepted by the gatekeeper",
+        status = {"open": "open", "accepted": "accepted",
                   "fixed": f"fixed in `{f.get('fixed_in', '')[:7]}`"}[f["status"]]
         if f["status"] != "open":
             title = f"~~{title}~~"
@@ -691,7 +667,7 @@ def post_verdict():
                f"[full reports]({part_link[1]})._"]
     if sensitive:
         summary += ["", sensitive_section(verdict)]
-    headings = {"blocking": "Blocking", "should-fix": "Should fix", "question": "Questions for the gatekeeper"}
+    headings = {"blocking": "Blocking", "should-fix": "Should fix", "question": "Questions for the reviewer"}
     for label, heading in headings.items():
         rows = sorted((f for f in register if f["label"] == label),
                       key=lambda f: (f["status"] != "open", int(f["id"][1:])))
@@ -730,74 +706,20 @@ def post_verdict():
 
 def check_verdict():
     repo, number = os.environ["REPO"], int(os.environ["PR_NUMBER"])
-    sha, base_ref = os.environ["HEAD_SHA"], os.environ["BASE_REF"]
+    sha = os.environ["HEAD_SHA"]
     found = find_verdict(repo, number, sha)
     if not found:
         fail([f"No automated review verdict for head commit {sha[:7]}."])
     verdict, at = found
-    if verdict["blocking"] > 0 and not override_valid(repo, number, gatekeeper_for(base_ref), at):
-        fail([f"Automated review reported {verdict['blocking']} blocking finding(s). Fix them, or the "
-              f"gatekeeper adds the '{OVERRIDE_LABEL}' label with a reason, then re-run this job."])
+    if verdict["blocking"] > 0 and not override_valid(repo, number, at):
+        fail([f"Automated review reported {verdict['blocking']} blocking finding(s). Fix them, or someone "
+              f"who has not contributed to this PR adds the '{OVERRIDE_LABEL}' label with a reason, "
+              "then re-run this job."])
     print(f"Verdict OK for {sha[:7]}: blocking={verdict['blocking']}")
 
 
-def final_gate():
-    repo = os.environ["REPO"]
-    m = re.search(r"/pr-(\d+)-([0-9a-f]{40})$", os.environ["MERGE_GROUP_HEAD_REF"])
-    if not m:
-        fail(["Cannot identify the PR from the merge group ref."])
-    number, sha = int(m.group(1)), m.group(2)
-    pr = get(f"repos/{repo}/pulls/{number}")
-    base_ref = pr["base"]["ref"]
-    problems = []
-
-    if not base_ref.startswith("staging/"):
-        print(f"Base {base_ref} is not a staging branch; nothing to enforce.")
-        return
-    if pr["head"]["sha"] != sha:
-        problems.append("The PR head changed after it entered the queue.")
-
-    gk = gatekeeper_for(base_ref)
-    who = contributors(repo, number, pr)
-    approved = approvers_on(repo, number, sha)
-
-    if not gk:
-        problems.append(f"No open work item with a gatekeeper for {base_ref}.")
-    elif gk in who:
-        problems.append(f"Gatekeeper {gk} contributed to this PR and cannot approve it. Reassign the work item.")
-    elif gk not in approved:
-        problems.append(f"Gatekeeper {gk} has not approved commit {sha[:7]}.")
-
-    found = find_verdict(repo, number, sha)
-    if not found:
-        problems.append(f"No automated review verdict for commit {sha[:7]}.")
-    else:
-        verdict, at = found
-        if verdict["blocking"] > 0 and not override_valid(repo, number, gk, at):
-            problems.append("Blocking automated findings have not been fixed or overridden by the gatekeeper.")
-
-    if problems:
-        fail(problems)
-    print(f"PR #{number} passes the final gate. Gatekeeper: {gk}. Approvers: {', '.join(sorted(approved))}")
-
-
-def pick_gatekeeper():
-    """Least-loaded gatekeeper from the roster, excluding the author."""
-    author = os.environ["AUTHOR"]
-    load = {u: 0 for u in roster()["gatekeepers"] if u != author}
-    if not load:
-        fail(["No eligible gatekeeper in roster.json"])
-    for issue in get_all(f"repos/{REVIEW_REPO}/issues?labels={WORK_ITEM_LABEL}&state=open"):
-        for a in issue["assignees"]:
-            if a["login"] in load:
-                load[a["login"]] += 1
-    choice = min(load, key=lambda u: load[u])  # ties go to roster order
-    print(choice)
-
-
 if __name__ == "__main__":
-    commands = {"plan": plan, "post-verdict": post_verdict, "check-verdict": check_verdict,
-                "final-gate": final_gate, "pick-gatekeeper": pick_gatekeeper}
+    commands = {"plan": plan, "post-verdict": post_verdict, "check-verdict": check_verdict}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         fail([f"usage: gate.py {{{'|'.join(commands)}}}"])
     commands[sys.argv[1]]()

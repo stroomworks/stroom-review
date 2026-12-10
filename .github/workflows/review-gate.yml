@@ -5,9 +5,9 @@
 # pinned to a commit SHA. It never comes from the PR branch, so authors
 # cannot change the gate in the PR it is gating.
 #
-# Ruleset workflows run only on pull_request (opened, synchronize, reopened)
-# and merge_group. The final gatekeeper check therefore runs in the merge
-# queue, after approvals exist.
+# It blocks a PR while the automated review has open blocking findings.
+# Approval is left to GitHub: the ruleset needs one approval from anyone with
+# write access other than the author or the last pusher.
 #
 # Pin every action below to a full commit SHA before use.
 
@@ -15,19 +15,17 @@ name: review-gate
 
 on:
   pull_request:
-  merge_group:
 
 permissions:
   contents: read
 
 concurrency:
-  group: review-gate-${{ github.event.pull_request.number || github.event.merge_group.head_ref }}
+  group: review-gate-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 env:
   REVIEW_REPO: stroomworks/stroom-review
   UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO }}   # org variable: owner/name of the upstream repository
-  WORK_BOT: stroomworks-bot[bot]
   # The commit of stroom-review this workflow file came from, so the prompt
   # and script match the pinned workflow. Verify on first deployment that
   # this resolves to the stroom-review SHA for ruleset workflows. If not,
@@ -81,7 +79,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check out gate (prompt, script, roster)
+      - name: Check out gate (prompt and script)
         uses: actions/checkout@v4
         with:
           repository: ${{ env.REVIEW_REPO }}
@@ -107,8 +105,6 @@ jobs:
 
       - name: Choose a full review or a re-review, and split it into parts
         id: plan
-        env:
-          ROSTER: ${{ github.workspace }}/gate/roster.json
         run: python3 gate/scripts/gate.py plan
 
       - uses: actions/upload-artifact@v4
@@ -139,7 +135,7 @@ jobs:
           path: src
           persist-credentials: false
 
-      - name: Check out gate (prompt, script, roster)
+      - name: Check out gate (prompt and script)
         uses: actions/checkout@v4
         with:
           repository: ${{ env.REVIEW_REPO }}
@@ -214,11 +210,10 @@ jobs:
       REPO: ${{ github.repository }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      BASE_REF: ${{ github.event.pull_request.base.ref }}
       EVENT_ACTION: ${{ github.event.action }}
       REVIEW_DIR: ${{ github.workspace }}/review
     steps:
-      - name: Check out gate (prompt, script, roster)
+      - name: Check out gate (prompt and script)
         uses: actions/checkout@v4
         with:
           repository: ${{ env.REVIEW_REPO }}
@@ -237,14 +232,13 @@ jobs:
           path: review/results
 
       - name: Post report
-        env:
-          ROSTER: ${{ github.workspace }}/gate/roster.json
         run: python3 gate/scripts/gate.py post-verdict
 
-  # 5. Blocks the PR while blocking findings are unresolved. To apply a
-  #    gatekeeper override, add the label then "Re-run failed jobs". Only
-  #    this job re-runs, not the Claude review. The blockers it accepts stay
-  #    accepted in the re-reviews after later pushes.
+  # 5. Blocks the PR while blocking findings are unresolved. To override,
+  #    someone who has not contributed to the PR adds the label, then uses
+  #    "Re-run failed jobs". Only this job re-runs, not the Claude review.
+  #    The blockers it accepts stay accepted in the re-reviews after later
+  #    pushes.
   ai-verdict:
     if: github.event_name == 'pull_request'
     needs: ai-report
@@ -254,7 +248,6 @@ jobs:
       REPO: ${{ github.repository }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      BASE_REF: ${{ github.event.pull_request.base.ref }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -264,24 +257,3 @@ jobs:
           persist-credentials: false
       - run: pip install --quiet "pyjwt[crypto]"   # pin a version
       - run: python3 gate/scripts/gate.py check-verdict
-
-  # 6. Final gate, in the merge queue: the gatekeeper (not a contributor) has
-  #    approved the exact head commit, and the verdict is clean or overridden.
-  final-gate:
-    if: github.event_name == 'merge_group'
-    runs-on: ubuntu-latest
-    env:
-      GITHUB_TOKEN: ${{ github.token }}
-      REPO: ${{ github.repository }}
-      MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ env.REVIEW_REPO }}
-          ref: ${{ env.GATE_REF }}
-          path: gate
-          persist-credentials: false
-      - run: pip install --quiet "pyjwt[crypto]"   # pin a version
-      - env:
-          ROSTER: ${{ github.workspace }}/gate/roster.json
-        run: python3 gate/scripts/gate.py final-gate
