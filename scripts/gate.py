@@ -15,10 +15,11 @@ Subcommands:
                  add the findings it left open to that branch's follow-ups
                  issue, and tick the ones it fixed.
 
-Follow-ups: findings still open or accepted when a PR merges go into one
-issue per staging branch. Later reviews of PRs into that branch check the
-open ones in the files they change, and an item is ticked when the PR that
-fixed it merges. People can also tick items by hand.
+Follow-ups: blocking and should-fix findings still open or accepted when a
+PR merges go into one issue per staging branch. Questions are for the PR's
+reviewer and are not carried over. Later reviews of PRs into that branch
+check the open follow-ups in the files they change, and one is ticked when
+the PR that fixed it merges. People can also tick them by hand.
 
 Merging also needs one approval, which GitHub enforces itself: from anyone
 with write access other than the author or the last pusher.
@@ -305,7 +306,8 @@ def follow_up_line(repo, f):
 def follow_ups_body(repo, branch, items):
     still = [f for f in items if f["status"] == "open"]
     done = [f for f in items if f["status"] != "open"]
-    out = [f"Findings that were still open, or accepted, when their PRs merged into `{branch}`.", "",
+    out = [f"Blocking and should-fix findings that were still open, or accepted, when their PRs "
+           f"merged into `{branch}`. Questions are for each PR's reviewer and are not carried over.", "",
            "A later PR into this branch that changes a finding's file is checked against it by the "
            "automated review, and the finding is ticked when that PR merges. Tick a finding by hand "
            "if it is dealt with another way, or untick it to reopen it. This issue closes when every "
@@ -686,7 +688,7 @@ def findings_table(repo, rows):
     out = ["| ID | Status | Check | Finding | Where | Report |", "| --- | --- | --- | --- | --- | --- |"]
     for f in rows:
         title = f["title"].replace("|", "\\|")
-        status = {"open": "open", "accepted": "accepted",
+        status = {"open": "for the reviewer" if f["label"] == "question" else "open", "accepted": "accepted",
                   "fixed": f"fixed in `{f.get('fixed_in', '')[:7]}`"}[f["status"]]
         if f["status"] != "open":
             title = f"~~{title}~~"
@@ -920,7 +922,9 @@ def follow_ups():
                     f["status"], f["fixed_by"] = "fixed", number
                     ticked += 1
             known = {f["key"] for f in items}
+            # Questions are for the PR's reviewer: approving the PR answers them.
             new = [f for f in verdict.get("register", []) if f["status"] in ("open", "accepted")
+                   and f["label"] in ("blocking", "should-fix")
                    and f"#{number} {f['id']}" not in known]
             # A blocker still open at merge was overridden, or the merge bypassed the gate.
             items += [{"key": f"#{number} {f['id']}", "pr": number, "id": f["id"], "label": f["label"],

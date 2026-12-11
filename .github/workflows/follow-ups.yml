@@ -1,6 +1,7 @@
 # Record the findings each merged PR left behind. For every PR merged into a
-# staging/* branch of stroomworks/stroom, add the findings still open or
-# accepted at merge to that branch's "Follow-ups: <branch>" issue, and tick the
+# staging/* branch of stroomworks/stroom, add the blocking and should-fix
+# findings still open or accepted at merge (not questions, which are for the
+# PR's reviewer) to that branch's "Follow-ups: <branch>" issue, and tick the
 # follow-ups the PR fixed. Each PR is then labelled follow-ups:recorded so it
 # is only done once.
 #

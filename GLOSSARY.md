@@ -56,12 +56,12 @@ workflows, `scripts/gate.py`, the rulesets and
 | **Finding IDs** | `B1, B2…` for blocking findings, `S1…` for should-fix and `Q1…` for questions. The numbers are unique across the whole PR. Inside a single report, Claude uses `F-1`, `F-2` and so on, which the gate renumbers. The summary table's Report column links to the full reports and names the part each finding is in. |
 | **Blocking** | A security, access-control, data-safety or correctness defect, a missing security test (G3), or an attempt to steer the reviewer (P3). It must be fixed or overridden before merge. |
 | **Should-fix** | A problem with maintainability, a non-security test or documentation. It doesn't block merging. |
-| **Question** | The reviewer needs more information to decide. |
+| **Question** | The reviewer needs more information to decide. Questions are for the PR's human reviewer: they're never re-checked, and approving the PR means the reviewer is satisfied, so they aren't carried into follow-ups. |
 | **Nit** | A trivial point. It isn't counted in the verdict. |
-| **Status** | `open`, `fixed in <sha>`, or `accepted`. |
+| **Status** | `open`, `fixed in <sha>`, or `accepted`. Questions show `for the reviewer` instead of `open`. |
 | **Override** | Someone who hasn't contributed to the PR adds the `ai-review:accepted` label after the verdict, then re-runs the failed job. The blockers it accepts stay accepted in later re-reviews. |
 | **Review reset** | New commits pushed while a PR is `in-review` dismiss approvals and remove the `in-review` and override labels. |
-| **Follow-up** | A finding that was still open, or accepted, when its PR merged into a staging branch. It's named with its PR, like `#140 B1`. Nits aren't carried over. |
+| **Follow-up** | A blocking or should-fix finding that was still open, or accepted, when its PR merged into a staging branch. It's named with its PR, like `#140 B1`. Questions and nits aren't carried over. |
 | **Follow-ups issue** | One issue per staging branch, `Follow-ups: <branch>`, written by the bot. It lists every follow-up as a checkbox. Reviews of later PRs into the branch check the open follow-ups in the files they change, and a follow-up is ticked when the PR that fixed it merges. Anyone can tick one by hand if it's dealt with another way, or untick it to reopen it. The issue closes when every box is ticked, so an open one means the epic still has loose ends before its upstream PR. |
 | **Coverage** | For each part, the share of changed lines the reviewer actually opened. |
 | **Not assessed** | The checks or files the reviewer didn't reach, left for a human to read. |
