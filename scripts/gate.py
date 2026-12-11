@@ -264,9 +264,9 @@ def fail(messages):
 # --- Follow-ups --------------------------------------------------------------
 
 def follow_ups_issue(repo, branch):
-    """The bot's follow-ups issue for a staging branch, with its items, after
-    applying any boxes people ticked or unticked by hand. (None, []) if there
-    is none yet."""
+    """The bot's follow-ups issue for a staging branch, with its items after
+    applying any boxes people ticked or unticked by hand, and the titles of
+    the PRs they came from. (None, [], {}) if there is none yet."""
     for issue in get_all(f"repos/{repo}/issues?labels={FOLLOW_UPS_LABEL}&state=all"):
         if issue["user"]["login"] != BOT_LOGIN or "pull_request" in issue:
             continue
@@ -286,8 +286,8 @@ def follow_ups_issue(repo, branch):
                 elif box is False and f["status"] != "open":
                     f["status"] = "open"
                     f.pop("fixed_by", None)
-            return issue, items
-    return None, []
+            return issue, items, state.get("prs", {})
+    return None, [], {}
 
 
 def follow_up_line(repo, f):
@@ -303,7 +303,20 @@ def follow_up_line(repo, f):
             f"{f['check']} · {title}{where}{report}{done}")
 
 
-def follow_ups_body(repo, branch, items):
+def by_pr(repo, items, prs):
+    """Items under a heading per PR, in the order the PRs merged, blockers
+    first within each."""
+    out = []
+    for number in dict.fromkeys(f["pr"] for f in items):
+        title = prs.get(str(number), "").replace("\n", " ")
+        out += ["", f"#### #{number}" + (f": {title}" if title else ""), ""]
+        out += [follow_up_line(repo, f) for f in sorted(
+            (f for f in items if f["pr"] == number),
+            key=lambda f: (f["label"] != "blocking", int(f["id"][1:])))]
+    return out
+
+
+def follow_ups_body(repo, branch, items, prs):
     still = [f for f in items if f["status"] == "open"]
     done = [f for f in items if f["status"] != "open"]
     out = [f"Blocking and should-fix findings that were still open, or accepted, when their PRs "
@@ -312,20 +325,21 @@ def follow_ups_body(repo, branch, items):
            "automated review, and the finding is ticked when that PR merges. Tick a finding by hand "
            "if it is dealt with another way, or untick it to reopen it. This issue closes when every "
            "finding is ticked, and reopens if a new one is added.", "",
-           f"### Open ({len(still)})", ""]
-    out += [follow_up_line(repo, f) for f in still] or ["None."]
+           f"### Open ({len(still)})"]
+    out += by_pr(repo, still, prs) or ["", "None."]
     if done:
-        out += ["", f"<details><summary>Done ({len(done)})</summary>", ""]
-        out += [follow_up_line(repo, f) for f in done] + ["", "</details>"]
+        out += ["", f"<details><summary>Done ({len(done)})</summary>"]
+        out += by_pr(repo, done, prs) + ["", "</details>"]
     # ">" escaped, so no title can end the HTML comment early
-    hidden = json.dumps({"branch": branch, "items": items}, separators=(",", ":")).replace(">", "\\u003e")
+    hidden = json.dumps({"branch": branch, "prs": prs, "items": items},
+                        separators=(",", ":")).replace(">", "\\u003e")
     return "\n".join(out) + f"\n\n{FOLLOW_UPS_MARKER}{hidden} -->"
 
 
-def save_follow_ups(repo, branch, issue, items):
+def save_follow_ups(repo, branch, issue, items, prs):
     """Create or update the branch's follow-ups issue, open while any finding
     is open. Returns the issue."""
-    body = follow_ups_body(repo, branch, items)
+    body = follow_ups_body(repo, branch, items, prs)
     state = "open" if any(f["status"] == "open" for f in items) else "closed"
     if issue:
         return api("PATCH", f"repos/{repo}/issues/{issue['number']}", {"body": body, "state": state})[0]
@@ -510,7 +524,7 @@ def plan():
     followups = {i: [] for i in recheck}
     issue = None
     if os.environ.get("BASE_REF", "").startswith("staging/"):
-        issue, items = follow_ups_issue(repo, os.environ["BASE_REF"])
+        issue, items, _ = follow_ups_issue(repo, os.environ["BASE_REF"])
         for f in items:
             path = f["where"].split(":")[0]
             if f["status"] == "open" and path in part_of:
@@ -905,7 +919,7 @@ def follow_ups():
         number, branch = pr["number"], pr["base"]["ref"]
         if branch not in issues:
             issues[branch] = follow_ups_issue(repo, branch)
-        issue, items = issues[branch]
+        issue, items, prs = issues[branch]
         found = find_verdict(repo, number, pr["head"]["sha"])
         if not found:
             latest = list(verdicts(repo, number))
@@ -931,9 +945,11 @@ def follow_ups():
                        "check": f["check"], "title": f["title"], "where": f["where"], "sha": f["sha"],
                        "link": f.get("link"), "status": "open",
                        "accepted": f["label"] == "blocking"} for f in new]
+            if new:
+                prs[str(number)] = pr["title"]
             if issue or items:
-                issue = save_follow_ups(repo, branch, issue, items)
-                issues[branch] = (issue, items)
+                issue = save_follow_ups(repo, branch, issue, items, prs)
+                issues[branch] = (issue, items, prs)
             print(f"#{number} into {branch}: {len(new)} follow-up(s) added, "
                   f"{ticked} ticked as fixed" + (f": {issue['html_url']}" if issue else ""))
         add_labels(repo, number, [RECORDED_LABEL])
