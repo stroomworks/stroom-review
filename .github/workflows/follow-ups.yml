@@ -15,7 +15,7 @@ name: follow-ups
 
 on:
   schedule:
-    - cron: "41 * * * *"
+    - cron: "11,26,41,56 * * * *"   # every 15 minutes, off the busy top of the hour
   workflow_dispatch:
 
 permissions:

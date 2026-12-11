@@ -40,7 +40,7 @@ workflows, `scripts/gate.py`, the rulesets and
 | **Re-review** | A review after a later push. It covers only the author's changes since the last verdict and re-checks the findings that verdict left open. Upstream changes brought in by merging or rebasing onto staging are left out, because the gate compares the head with the last reviewed commit carried onto the current base. If that commit no longer applies cleanly, the gate reviews everything again but keeps the earlier findings. |
 | **Part** | A chunk of about 3,000 changed lines, each reviewed in its own Claude run, 3 at a time. Parts stay that size however large the PR is, so each can be read in full. A review that would need more than 100 parts stops, in case the PR is against the wrong base, unless the PR has the `ai-review:large` label. |
 | **Post verdict / report** | Gate step 4: combines the parts, posts the full reports and updates the summary comment. It also sets the `sensitive` and `in-review` labels. |
-| **follow-ups** | A workflow that runs every hour. For each PR merged into a staging branch, it adds the findings the PR left open to that branch's follow-ups issue, and ticks the follow-ups the PR fixed. |
+| **follow-ups** | A workflow that runs every 15 minutes. For each PR merged into a staging branch, it adds the findings the PR left open to that branch's follow-ups issue, and ticks the follow-ups the PR fixed. |
 | **Check verdict** | Gate step 5: fails while blocking findings are unresolved and not overridden. Together with one approval, this is all a PR needs to merge. |
 
 ## Verdicts and findings
