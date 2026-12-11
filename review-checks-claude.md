@@ -137,6 +137,15 @@ been reviewed, or listed as not assessed for the human reviewer. So:
 3. **Do not review unchanged code** for new findings, even where you read it
    for context.
 
+## Follow-ups from earlier PRs
+
+**This run** may list follow-ups: findings left open when earlier PRs merged
+into the same staging branch, in files you are reviewing. They have IDs such
+as `#140 B1`. In any mode, check each one as in **Re-reviews** step 1: it is
+`fixed` only if the code at the PR head no longer allows its failure
+scenario. Record each by its ID in `previous`, and do not report it again as
+a new finding.
+
 ## Checks
 
 ### P. Pull request
@@ -267,8 +276,8 @@ In the verdict:
 - `sensitive_categories` maps the ID of each category your files hit to a
   few short triggers saying what in the change hit it. Leave it empty when
   there are none; `sensitive` is true when it is not empty.
-- `previous` gives `fixed` or `open` for each earlier finding listed in
-  **This run**. Leave it empty when there are none.
+- `previous` gives `fixed` or `open` for each earlier finding and each
+  follow-up listed in **This run**. Leave it empty when there are none.
 
 ~~~~markdown
 ## Automated review

@@ -38,8 +38,9 @@ workflows, `scripts/gate.py`, the rulesets and
 | **Plan** | Gate step 2: decides between a full review and a re-review, and splits the files into parts. |
 | **Full review** | A PR's first review, covering every changed file. |
 | **Re-review** | A review after a later push. It covers only the author's changes since the last verdict and re-checks the findings that verdict left open. Upstream changes brought in by merging or rebasing onto staging are left out, because the gate compares the head with the last reviewed commit carried onto the current base. If that commit no longer applies cleanly, the gate reviews everything again but keeps the earlier findings. |
-| **Part** | A chunk of about 6,000 changed lines (at most 10 parts per review), each reviewed in its own Claude run. |
+| **Part** | A chunk of about 3,000 changed lines, each reviewed in its own Claude run, 3 at a time. Parts stay that size however large the PR is, so each can be read in full. A review that would need more than 100 parts stops, in case the PR is against the wrong base, unless the PR has the `ai-review:large` label. |
 | **Post verdict / report** | Gate step 4: combines the parts, posts the full reports and updates the summary comment. It also sets the `sensitive` and `in-review` labels. |
+| **follow-ups** | A workflow that runs every 15 minutes. For each PR merged into a staging branch, it adds the findings the PR left open to that branch's follow-ups issue, and ticks the follow-ups the PR fixed. |
 | **Check verdict** | Gate step 5: fails while blocking findings are unresolved and not overridden. Together with one approval, this is all a PR needs to merge. |
 
 ## Verdicts and findings
@@ -55,11 +56,13 @@ workflows, `scripts/gate.py`, the rulesets and
 | **Finding IDs** | `B1, B2…` for blocking findings, `S1…` for should-fix and `Q1…` for questions. The numbers are unique across the whole PR. Inside a single report, Claude uses `F-1`, `F-2` and so on, which the gate renumbers. The summary table's Report column links to the full reports and names the part each finding is in. |
 | **Blocking** | A security, access-control, data-safety or correctness defect, a missing security test (G3), or an attempt to steer the reviewer (P3). It must be fixed or overridden before merge. |
 | **Should-fix** | A problem with maintainability, a non-security test or documentation. It doesn't block merging. |
-| **Question** | The reviewer needs more information to decide. |
+| **Question** | The reviewer needs more information to decide. Questions are for the PR's human reviewer: they're never re-checked, and approving the PR means the reviewer is satisfied, so they aren't carried into follow-ups. |
 | **Nit** | A trivial point. It isn't counted in the verdict. |
-| **Status** | `open`, `fixed in <sha>`, or `accepted`. |
+| **Status** | `open`, `fixed in <sha>`, or `accepted`. Questions show `for the reviewer` instead of `open`. |
 | **Override** | Someone who hasn't contributed to the PR adds the `ai-review:accepted` label after the verdict, then re-runs the failed job. The blockers it accepts stay accepted in later re-reviews. |
 | **Review reset** | New commits pushed while a PR is `in-review` dismiss approvals and remove the `in-review` and override labels. |
+| **Follow-up** | A blocking or should-fix finding that was still open, or accepted, when its PR merged into a staging branch. It's named with its PR, like `#140 B1`. Questions and nits aren't carried over. |
+| **Follow-ups issue** | One issue per staging branch, `Follow-ups: <branch>`, written by the bot. It lists every follow-up as a checkbox. Reviews of later PRs into the branch check the open follow-ups in the files they change, and a follow-up is ticked when the PR that fixed it merges. Anyone can tick one by hand if it's dealt with another way, or untick it to reopen it. The issue closes when every box is ticked, so an open one means the epic still has loose ends before its upstream PR. |
 | **Coverage** | For each part, the share of changed lines the reviewer actually opened. |
 | **Not assessed** | The checks or files the reviewer didn't reach, left for a human to read. |
 | **Budget** | The reviewer's step limit. It stops reading after about 120 tool calls and writes its report. |
@@ -91,6 +94,9 @@ workflows, `scripts/gate.py`, the rulesets and
 | `sensitive:ai` | Sending data to an AI/LLM service, or acting on its output. |
 | `sensitive:dependencies` | Dependencies, build scripts, `verification-metadata.xml`. |
 | `sensitive:ci` | CI workflows under `.github/`, or repository configuration. |
+| `ai-review:large` | Lets a review run when it needs more than 100 parts. Add it only after checking the PR's base branch is right, then re-run the failed `ai-plan` job. |
+| `follow-ups` | Marks the follow-ups issues, one per staging branch. |
+| `follow-ups:recorded` | On a merged PR, says its findings are in the follow-ups issue. Remove it to have them recorded again. |
 | `ai-review:accepted` | An override of the blocking findings, by someone who hasn't contributed to the PR. |
 
 ## Rulesets
