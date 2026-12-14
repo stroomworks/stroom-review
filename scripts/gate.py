@@ -38,9 +38,12 @@ import html
 import json
 import os
 import re
+import socket
 import subprocess
 from datetime import datetime, timezone
 import sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -80,6 +83,7 @@ SENSITIVE_CATEGORIES = {
 }
 SENSITIVE_COLOR = "d93f0b"
 MAX_COMMENT = 60000
+API_ATTEMPTS = 4   # one call and up to three retries
 # Each part is one Claude run with a fixed step budget, so parts stay small
 # enough to read in full however large the PR is. Above PART_GUARD parts the
 # review only runs with LARGE_LABEL, which catches a PR against the wrong base
@@ -113,9 +117,32 @@ def api(method, path, body=None):
         req.add_header("Authorization", f"Bearer {os.environ['GITHUB_TOKEN']}")
     if data is not None:
         req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req) as resp:
-        raw = resp.read()
-        return (json.loads(raw) if raw else None), resp.headers
+    # GitHub's API fails now and then with a 5xx, or a 429 when calls come
+    # too fast. Retry those a few times with a growing wait, or as long as
+    # Retry-After asks. A POST that failed with 500, 502 or 504 may still have
+    # been carried out, and repeating it could post a comment twice, so a POST
+    # is retried only after a 429 or 503, which mean the request was refused.
+    retry = {429, 503} if method == "POST" else {429, 500, 502, 503, 504}
+    for attempt in range(API_ATTEMPTS):
+        last = attempt == API_ATTEMPTS - 1
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                raw = resp.read()
+                return (json.loads(raw) if raw else None), resp.headers
+        except urllib.error.HTTPError as e:
+            if e.code not in retry or last:
+                raise
+            wait = min(int(e.headers.get("Retry-After") or 0) or 2 ** (attempt + 1), 60)
+            reason = f"HTTP {e.code}"
+        except urllib.error.URLError as e:
+            # A network failure. A POST is retried only if it never reached
+            # GitHub; a timeout may come after GitHub carried it out.
+            reached = not isinstance(e.reason, (ConnectionRefusedError, socket.gaierror))
+            if last or not isinstance(e.reason, OSError) or (method == "POST" and reached):
+                raise
+            wait, reason = 2 ** (attempt + 1), str(e.reason)
+        print(f"::warning::GitHub API {method} {url.split('?')[0]}: {reason}; retrying in {wait}s")
+        time.sleep(wait)
 
 
 def get(path):
@@ -277,6 +304,10 @@ SKIP_SPANS = re.compile(r"<!--.*?-->|^(?:```|~~~).*?^(?:```|~~~)[ \t]*$|`[^`\n]*
 OTHER_LINK = re.compile(r"\[([^\]\n]*)\]\((https?://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+[^)\s]*)\)")
 OTHER_URL = re.compile(r"(?<![\w/`])https?://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+(?:[^\s)\]>`]*[^\s)\]>`.,;:!?])?")
 OTHER_REF = re.compile(r"(?<![\w/`.-])([\w.-]+/[\w.-]+)#\d+\b")
+# A bare #N or GH-N. In a fork, a number the fork has no issue or PR for
+# links to the parent repository, so "#5092" in a review of a stroomworks
+# PR mentions the PR on the upstream issue.
+BARE_REF = re.compile(r"(?<![\w&/`#-])(?:#|GH-)\d+\b", re.I)
 
 
 def unlink(repo, text):
@@ -295,6 +326,18 @@ def unlink(repo, text):
         out += [plain(text[at:m.start()]), m.group(0)]
         at = m.end()
     return "".join(out + [plain(text[at:])])
+
+
+def unlink_bare(text):
+    """Claude's text with bare #N and GH-N references put in code spans, so
+    GitHub does not link them. Only for text Claude wrote: the gate's own
+    references to PRs in the same repository, such as "#140 S1", should
+    stay links."""
+    out, at = [], 0
+    for m in SKIP_SPANS.finditer(text):
+        out += [BARE_REF.sub(lambda r: f"`{r.group(0)}`", text[at:m.start()]), m.group(0)]
+        at = m.end()
+    return "".join(out + [BARE_REF.sub(lambda r: f"`{r.group(0)}`", text[at:])])
 
 
 def comment(repo, number, body):
@@ -748,7 +791,7 @@ def part_body(i, n, report, ids, found):
     """Part i's report, folded, with its own finding numbers replaced by the
     PR-wide ones. The part's heading line lists those numbers, and each
     finding is folded on its own."""
-    text = re.sub(JSON_BLOCK, "", report, flags=re.S).strip()
+    text = unlink_bare(re.sub(JSON_BLOCK, "", report, flags=re.S).strip())
     text = re.sub(r"^#{2,3} ", "#### ", text, flags=re.M)
     text = re.sub(r"\bF-\d+\b", lambda m: ids.get(m.group(0), m.group(0)), text)
     listed = ", ".join(f["id"] for f in found)
@@ -964,20 +1007,20 @@ def post_verdict():
             letter = LETTERS[label_of(f)]
             last[letter] += 1
             new = {"id": f"{letter}{last[letter]}", "label": label_of(f), "check": str(f.get("check", "")),
-                   "title": str(f.get("title") or "not listed; see the report"),
+                   "title": unlink_bare(str(f.get("title") or "not listed; see the report")),
                    "where": str(f.get("where", "")), "sha": sha, "status": "open", "report_part": i}
             if f.get("ref"):
                 ids[i][str(f["ref"])] = new["id"]
             found[i].append(new)
         hit = v.get("sensitive_categories") if isinstance(v.get("sensitive_categories"), dict) else {}
         for c, why in hit.items():
-            why = [str(t) for t in why] if isinstance(why, list) else [str(why)]
+            why = [unlink_bare(str(t)) for t in why] if isinstance(why, list) else [unlink_bare(str(why))]
             if c in SENSITIVE_CATEGORIES:
                 categories.setdefault(c, [])
                 categories[c] += [t for t in why if t not in categories[c]]
             triggers += [t for t in why if t not in triggers]
         sensitive |= bool(v.get("sensitive")) or bool(hit)
-        triggers += [t for t in v.get("sensitive_triggers", []) if t not in triggers]
+        triggers += [t for t in map(unlink_bare, map(str, v.get("sensitive_triggers", []))) if t not in triggers]
 
     # The full reports, headed with what this review did, so each one still
     # reads as a line of history once a later review hides it.
@@ -1071,7 +1114,7 @@ def post_verdict():
         else:
             c = coverage(review / f"part-{i}.patch", stream)
             text = "no changed lines" if c is None else f"{c[0]:.0%}, {c[2] - c[1]} of {c[2]} files opened"
-        skipped = ", ".join(str(s) for s in v.get("not_assessed") or [])
+        skipped = unlink_bare(", ".join(str(s) for s in v.get("not_assessed") or []))
         summary.append(f"- Part {i}: {text}" + (f". Not assessed: {skipped}" if skipped else ""))
     summary += ["", "</details>"]
     section = "\n".join(summary)

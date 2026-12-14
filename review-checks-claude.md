@@ -61,10 +61,12 @@ this prompt says which files are yours and where these inputs are:
 
 1. **Intent.** From the issue, not the PR description, write two or three
    sentences on what is being asked for. Note any gap between that and what
-   the PR does. Call the issue "the upstream issue" or `#<number>`. Never
-   write it as `owner/repo#<number>` or as a link: GitHub would add the PR to
-   the upstream issue's timeline. The same goes for any other repository's
-   issues or PRs.
+   the PR does. Call the issue "the upstream issue". Never write its number
+   as `#<number>`, `GH-<number>` or `owner/repo#<number>`, or link to it:
+   GitHub would add the PR to the upstream issue's timeline. This repository
+   is a fork, so even a bare `#<number>` points at the upstream repository.
+   The same goes for any other issue or PR you mention: describe it, or put
+   its number in a code span.
 2. **Classify each of your files** as one of the following:
    - **Sensitive**: matches a trigger below. Read every line, plus the
      surrounding code.
