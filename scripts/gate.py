@@ -247,12 +247,41 @@ def remove_label(repo, number, label):
         pass
 
 
+# A reference to another repository's issue or PR, as owner/repo#N or as an
+# issue or PR URL, makes GitHub add "mentioned this" to that issue. Reviews
+# summarise the upstream issue, so without this every review of a PR would
+# show up on the upstream issue's timeline. Code spans, code blocks and HTML
+# comments are not linked by GitHub, so they are left alone.
+SKIP_SPANS = re.compile(r"<!--.*?-->|^(?:```|~~~).*?^(?:```|~~~)[ \t]*$|`[^`\n]*`", re.S | re.M)
+OTHER_LINK = re.compile(r"\[([^\]\n]*)\]\((https?://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+[^)\s]*)\)")
+OTHER_URL = re.compile(r"(?<![\w/`])https?://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+(?:[^\s)\]>`]*[^\s)\]>`.,;:!?])?")
+OTHER_REF = re.compile(r"(?<![\w/`.-])([\w.-]+/[\w.-]+)#\d+\b")
+
+
+def unlink(repo, text):
+    """text with references to other repositories' issues and PRs put in code
+    spans, so posting it does not mention them on those issues."""
+    def other(m, group):
+        return m.group(group).lower() != repo.lower()
+
+    def plain(chunk):
+        chunk = OTHER_LINK.sub(lambda m: f"{m.group(1)} (`{m.group(2)}`)" if other(m, 3) else m.group(0), chunk)
+        chunk = OTHER_URL.sub(lambda m: f"`{m.group(0)}`" if other(m, 1) else m.group(0), chunk)
+        return OTHER_REF.sub(lambda m: f"`{m.group(0)}`" if other(m, 1) else m.group(0), chunk)
+
+    out, at = [], 0
+    for m in SKIP_SPANS.finditer(text):
+        out += [plain(text[at:m.start()]), m.group(0)]
+        at = m.end()
+    return "".join(out + [plain(text[at:])])
+
+
 def comment(repo, number, body):
-    return api("POST", f"repos/{repo}/issues/{number}/comments", {"body": body})[0]
+    return api("POST", f"repos/{repo}/issues/{number}/comments", {"body": unlink(repo, body)})[0]
 
 
 def edit_comment(repo, comment_id, body):
-    api("PATCH", f"repos/{repo}/issues/comments/{comment_id}", {"body": body})
+    api("PATCH", f"repos/{repo}/issues/comments/{comment_id}", {"body": unlink(repo, body)})
 
 
 def fail(messages):
@@ -339,7 +368,7 @@ def follow_ups_body(repo, branch, items, prs):
 def save_follow_ups(repo, branch, issue, items, prs):
     """Create or update the branch's follow-ups issue, open while any finding
     is open. Returns the issue."""
-    body = follow_ups_body(repo, branch, items, prs)
+    body = unlink(repo, follow_ups_body(repo, branch, items, prs))
     state = "open" if any(f["status"] == "open" for f in items) else "closed"
     if issue:
         return api("PATCH", f"repos/{repo}/issues/{issue['number']}", {"body": body, "state": state})[0]
