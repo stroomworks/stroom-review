@@ -17,9 +17,9 @@ Subcommands:
 
 Follow-ups: blocking and should-fix findings still open or accepted when a
 PR merges go into one issue per staging branch. Questions are for the PR's
-reviewer and are not carried over. Later reviews of PRs into that branch
-check the open follow-ups in the files they change, and one is ticked when
-the PR that fixed it merges. People can also tick them by hand.
+reviewer and are not carried over. Every later review of a PR into that
+branch checks all its open follow-ups, and one is ticked when the PR that
+fixed it merges. People can also tick them by hand.
 
 Merging also needs one approval, which GitHub enforces itself: from anyone
 with write access other than the author or the last pusher.
@@ -510,25 +510,31 @@ def plan():
     size_check(repo, number, parts)
     (review / "files.txt").write_text("".join(f"{p}\t{n}\n" for p, n in all_files))
 
+    # Every open blocker and should-fix finding is re-checked on every run, not
+    # only those whose file changed: a fix is often somewhere else, such as a
+    # test, the CHANGELOG, a caller or a commit message. Each goes to the part
+    # that has its file, or else to the part with the fewest re-checks so far.
     part_of = {path: i for i, part in enumerate(parts, 1) for path, _ in part}
     recheck = {i: [] for i in range(1, len(parts) + 1)}
     for f in prev["register"] if prev else []:
-        path = f["where"].split(":")[0]
-        if f["status"] == "open" and (f["label"] == "blocking"
-                                      or (f["label"] == "should-fix" and path in part_of)):
-            f["part"] = part_of.get(path, 1)
+        if f["status"] == "open" and f["label"] in ("blocking", "should-fix"):
+            path = f["where"].split(":")[0]
+            f["part"] = part_of.get(path) or min(recheck, key=lambda i: (len(recheck[i]), i))
             recheck[f["part"]].append(f)
 
-    # Open follow-ups from earlier PRs into this staging branch, in files
-    # this run reviews, for the part that has the file.
+    # Every open follow-up from earlier PRs into this staging branch is checked
+    # on every run, wherever its fix might be: by the part that has its file,
+    # or else by the part with the fewest checks so far.
     followups = {i: [] for i in recheck}
     issue = None
     if os.environ.get("BASE_REF", "").startswith("staging/"):
         issue, items, _ = follow_ups_issue(repo, os.environ["BASE_REF"])
         for f in items:
-            path = f["where"].split(":")[0]
-            if f["status"] == "open" and path in part_of:
-                followups[part_of[path]].append(f)
+            if f["status"] == "open":
+                path = f["where"].split(":")[0]
+                i = part_of.get(path) or min(
+                    followups, key=lambda k: (len(recheck[k]) + len(followups[k]), k))
+                followups[i].append(f)
 
     for i, part in enumerate(parts, 1):
         paths = [p for p, _ in part]
