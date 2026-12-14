@@ -125,13 +125,17 @@ is always better than no report.
 ## Re-reviews
 
 When **This run** says it is a re-review, the files and the diff are only
-what changed since the last reviewed commit. The rest of the PR has already
+what changed since the last reviewed commit, in files the PR still changes
+against the base branch. A commit that undoes an earlier commit of the PR is
+not a change to report. The rest of the PR has already
 been reviewed, or listed as not assessed for the human reviewer. So:
 
 1. **Re-check each earlier finding** listed in **This run**: every blocker
-   and should-fix item still open, whether or not its file is one of yours.
-   It is `fixed` only if the code at the PR head no longer allows the failure
-   scenario, or the thing it asked for now exists. Judge it from the PR head,
+   and should-fix item still open, whether or not its file is one of yours,
+   and any question listed. It is `fixed` only if the code at the PR head no
+   longer allows the failure scenario, or the thing it asked for now exists,
+   or the PR no longer makes the change it is about: a file that is not in
+   `files.txt` is back as it is on the base branch. Judge it from the PR head,
    not from your diff: the fix is often in a file outside your part, or one
    it does not cite. Look before deciding:
    - the file and code it cites, as they are now in the source tree;

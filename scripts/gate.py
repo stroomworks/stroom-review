@@ -5,12 +5,13 @@ Subcommands:
   plan           Before the Claude review: choose a full review or a review of
                  the changes since the last verdict, and split the files into
                  parts, one Claude run each.
-  post-verdict   After the Claude review: combine the parts, post the report,
-                 and label the PR ('in-review' if there are no blocking
-                 findings).
+  post-verdict   After the Claude review: combine the parts, post the full
+                 reports, write the summary into the PR description, hide
+                 the reports of earlier reviews as outdated, and label the PR
+                 ('in-review' if there are no blocking findings).
   check-verdict  Fail unless the Claude verdict for the head commit has no
                  blocking findings, or someone who is not a contributor has
-                 overridden them.
+                 overridden them. Shows the summary on the job's page.
   follow-ups     Run on a schedule: for each PR merged into a staging branch,
                  add the findings it left open to that branch's follow-ups
                  issue, and tick the ones it fixed.
@@ -38,6 +39,7 @@ import json
 import os
 import re
 import subprocess
+from datetime import datetime, timezone
 import sys
 import urllib.request
 from pathlib import Path
@@ -47,6 +49,17 @@ REVIEW_REPO = os.environ.get("REVIEW_REPO", "stroomworks/stroom-review")
 ACTIONS_BOT = "github-actions[bot]"
 
 MARKER = "<!-- review-gate:verdict "
+# The gate's section of the PR description, which holds the summary.
+SUMMARY_START = "<!-- review-gate:summary -->"
+SUMMARY_END = "<!-- /review-gate:summary -->"
+# Marks a full-reports comment, so later reviews can hide it as outdated.
+REPORT_MARKER = "<!-- review-gate:report -->"
+# Gate comments a later review hides as outdated: full reports (the second
+# pattern is their heading before REPORT_MARKER existed), the old "Review
+# reset" notice, and notices of parts that failed.
+OUTDATED = re.compile(re.escape(REPORT_MARKER) + r"|^### Automated review of `|^\*\*Review reset\.\*\*"
+                      r"|^Automated review for `[0-9a-f]+`: part ", re.M)
+LEGACY_REPORT = re.compile(r"^### Automated review of `([0-9a-f]{7,})`: full reports", re.M)
 OVERRIDE_LABEL = "ai-review:accepted"
 IN_REVIEW_LABEL = "in-review"
 SENSITIVE_LABEL = "sensitive"
@@ -123,6 +136,14 @@ def get_all(path):
     return items
 
 
+def graphql(query, **variables):
+    """A GraphQL call. GitHub reports its errors with a 200 response."""
+    result = api("POST", f"{API}/graphql", {"query": query, "variables": variables})[0] or {}
+    if result.get("errors"):
+        raise RuntimeError("; ".join(str(e.get("message", e)) for e in result["errors"]))
+    return result
+
+
 # --- Shared lookups ----------------------------------------------------------
 
 def pr_commits(repo, number, pr):
@@ -187,7 +208,7 @@ def authentic(verdict, token, repo):
 def verdicts(repo, number):
     """Authentic verdicts on this PR, oldest first, as (verdict, time, comment
     id). The time is when the comment was last edited, because each review
-    rewrites the same summary comment."""
+    rewrites the same verdict comment."""
     for c in get_all(f"repos/{repo}/issues/{number}/comments"):
         if c["user"]["login"] != ACTIONS_BOT or MARKER not in c["body"]:
             continue
@@ -350,8 +371,8 @@ def follow_ups_body(repo, branch, items, prs):
     done = [f for f in items if f["status"] != "open"]
     out = [f"Blocking and should-fix findings that were still open, or accepted, when their PRs "
            f"merged into `{branch}`. Questions are for each PR's reviewer and are not carried over.", "",
-           "A later PR into this branch that changes a finding's file is checked against it by the "
-           "automated review, and the finding is ticked when that PR merges. Tick a finding by hand "
+           "Every later PR into this branch is checked against each open finding by the automated "
+           "review, and a finding is ticked when the PR that fixed it merges. Tick a finding by hand "
            "if it is dealt with another way, or untick it to reopen it. This issue closes when every "
            "finding is ticked, and reopens if a new one is added.", "",
            f"### Open ({len(still)})"]
@@ -467,14 +488,16 @@ def previous_review(repo, number, head):
     return {"sha": verdict["sha"], "register": register,
             "sensitive": verdict["sensitive"], "triggers": verdict.get("triggers", []),
             "categories": verdict.get("categories", {}),
-            "followups_fixed": verdict.get("followups_fixed", [])}
+            "followups_fixed": verdict.get("followups_fixed", []),
+            "history": verdict.get("history")}
 
 
 def run_section(i, n, part, prev, full, recheck, review, total_files, followups=()):
     """The end of the prompt for part i: what to review and where it is."""
     if not full:
         mode = (f"Re-review of the changes since `{prev['sha'][:7]}`, the last reviewed commit, "
-                f"part {i} of {n}. The diff leaves out what came from the base branch. "
+                f"part {i} of {n}. The diff leaves out what came from the base branch, and files "
+                "the PR no longer changes. "
                 "Follow **Re-reviews** above.")
     elif prev:
         mode = (f"Full review, part {i} of {n}. The last reviewed commit, `{prev['sha'][:7]}`, no "
@@ -535,7 +558,12 @@ def plan():
     full = old is None
     rng = [f"{base}...{head}"] if full else [old, head]
     all_files = changed(f"{base}...{head}")
-    parts = split(changed(*rng))
+    # A re-review covers only files the PR still changes against the base. A
+    # file put back as it is on the base, by a revert for example, is no
+    # longer part of the PR, so there is nothing in it to review.
+    in_pr = {p for p, _ in all_files}
+    touched = {p for p, _ in changed(*rng)}
+    parts = split([f for f in changed(*rng) if f[0] in in_pr])
     size_check(repo, number, parts)
     (review / "files.txt").write_text("".join(f"{p}\t{n}\n" for p, n in all_files))
 
@@ -545,9 +573,12 @@ def plan():
     # that has its file, or else to the part with the fewest re-checks so far.
     part_of = {path: i for i, part in enumerate(parts, 1) for path, _ in part}
     recheck = {i: [] for i in range(1, len(parts) + 1)}
+    # Open questions are re-checked when this run's commits touch their file,
+    # so one about a change the PR has since undone can be resolved.
     for f in prev["register"] if prev else []:
-        if f["status"] == "open" and f["label"] in ("blocking", "should-fix"):
-            path = f["where"].split(":")[0]
+        path = f["where"].split(":")[0]
+        if f["status"] == "open" and (f["label"] in ("blocking", "should-fix")
+                                      or (f["label"] == "question" and path in touched)):
             f["part"] = part_of.get(path) or min(recheck, key=lambda i: (len(recheck[i]), i))
             recheck[f["part"]].append(f)
 
@@ -573,6 +604,7 @@ def plan():
             run_section(i, len(parts), part, prev, full, recheck[i], review, len(all_files), followups[i]))
     (review / "plan.json").write_text(json.dumps({
         "parts": len(parts), "previous": prev, "full": full,
+        "files": sum(len(part) for part in parts),
         "followups": {f["key"]: i for i, fs in followups.items() for f in fs},
         "followups_issue": issue["html_url"] if issue else None}))
 
@@ -733,37 +765,152 @@ def questions(k):
     return f"{k} question" + ("" if k == 1 else "s")
 
 
+def where_link(repo, f):
+    path, _, line = f["where"].partition(":")
+    if not path:
+        return ""
+    url = f"https://github.com/{repo}/blob/{f['sha']}/{path}" + (f"#L{line}" if line.isdigit() else "")
+    return f"[`{path.rsplit('/', 1)[-1]}{':' + line if line else ''}`]({url})"
+
+
+def report_link(f):
+    label = f"`{f['sha'][:7]}`" + (f" · part {f['report_part']}" if f.get("report_part") else "")
+    return f"[{label}]({f['link']})" if f.get("link") else label
+
+
+def cell(text):
+    return str(text).replace("|", "\\|").replace("\n", " ")
+
+
 def findings_table(repo, rows):
-    out = ["| ID | Status | Check | Finding | Where | Report |", "| --- | --- | --- | --- | --- | --- |"]
+    """Open findings: what still needs the author or the reviewer."""
+    out = ["| ID | Check | Finding | Where | Report |", "| --- | --- | --- | --- | --- |"]
     for f in rows:
-        title = f["title"].replace("|", "\\|")
-        status = {"open": "for the reviewer" if f["label"] == "question" else "open", "accepted": "accepted",
-                  "fixed": f"fixed in `{f.get('fixed_in', '')[:7]}`"}[f["status"]]
-        if f["status"] != "open":
-            title = f"~~{title}~~"
-        path, _, line = f["where"].partition(":")
-        url = f"https://github.com/{repo}/blob/{f['sha']}/{path}" + (f"#L{line}" if line.isdigit() else "")
-        where = f"[`{path.rsplit('/', 1)[-1]}{':' + line if line else ''}`]({url})" if path else ""
-        label = f"`{f['sha'][:7]}`" + (f" · part {f['report_part']}" if f.get("report_part") else "")
-        report = f"[{label}]({f['link']})" if f.get("link") else label
-        out.append(f"| **{f['id']}** | {status} | {f['check']} | {title} | {where} | {report} |")
+        fid = f"**{f['id']}**" + (" (accepted)" if f["status"] == "accepted" else "")
+        out.append(f"| {fid} | {f['check']} | {cell(f['title'])} | {where_link(repo, f)} | {report_link(f)} |")
+    return out
+
+
+def resolved_table(rows):
+    out = ["| ID | Finding | Resolved in |", "| --- | --- | --- |"]
+    for f in rows:
+        out.append(f"| **{f['id']}** | ~~{cell(f['title'])}~~ | `{f.get('fixed_in', '')[:7]}` |")
+    return out
+
+
+def ids_text(ids, limit=8):
+    """Finding IDs as text, or a count when there are many."""
+    if not ids:
+        return "nothing"
+    if len(ids) <= limit:
+        return " ".join(ids)
+    blocking = sum(1 for i in ids if i.startswith("B"))
+    return f"{len(ids)}" + (f" ({blocking} blocking)" if blocking else "")
+
+
+def when_text(at):
+    try:
+        return datetime.fromisoformat(at.replace("Z", "+00:00")).strftime("%-d %b %H:%M")
+    except (ValueError, AttributeError):
+        return ""
+
+
+def by_id(f):
+    return "BSQ".index(f["id"][0]), int(f["id"][1:])
+
+
+def history_table(register, history):
+    out = ["| Commit | When (UTC) | Kind | Raised | Resolved |", "| --- | --- | --- | --- | --- |"]
+    for h in reversed(history):
+        short = h["sha"][:7]
+        raised = [f["id"] for f in sorted(register, key=by_id) if f["sha"][:7] == short]
+        resolved = [f["id"] for f in sorted(register, key=by_id) if f.get("fixed_in", "")[:7] == short]
+        out.append(f"| `{short}` | {when_text(h.get('at'))} | {h.get('kind', '')} "
+                   f"| {ids_text(raised)} | {ids_text(resolved)} |")
     return out
 
 
 def sensitive_section(verdict):
-    """The summary's account of why the PR is sensitive: its categories, and
-    the triggers under each. Triggers from reviews before categories existed
-    are listed apart."""
+    """One chip per category, and the triggers folded under each, so a PR
+    that touches many areas still gets a short section. Triggers from
+    reviews before categories existed are listed apart."""
     cats = verdict["categories"]
     named = {t for why in cats.values() for t in why}
     loose = [t for t in verdict["triggers"] if t not in named]
-    head = "**Sensitive:** " + (", ".join(f"`{SENSITIVE_LABEL}:{c}`" for c in cats) or "yes")
-    lines = [f"- **{c}:** " + "; ".join(why) for c, why in cats.items()]
-    if loose:
-        lines.append(("- **Not categorised:** " if cats else "- ") + "; ".join(loose))
-    if not lines:
+    head = "**Sensitive:** " + (" ".join(f"`{SENSITIVE_LABEL}:{c}`" for c in cats) or "yes")
+    groups = list(cats.items()) + ([("not categorised", loose)] if loose else [])
+    if not groups:
         return head
-    return "\n".join([head, "", "<details><summary>Why</summary>", "", *lines, "", "</details>"])
+    total = sum(len(why) for _, why in groups)
+    lines = [head, "", f"<details><summary>Why it is sensitive: {len(cats)} categories, "
+                       f"{total} trigger{'s' if total != 1 else ''}</summary>", ""]
+    for c, why in groups:
+        lines += [f"<details><summary><b>{html.escape(c)}</b>: {len(why)} "
+                  f"trigger{'s' if len(why) != 1 else ''}</summary>", "", *[f"- {t}" for t in why], "",
+                  "</details>", ""]
+    return "\n".join(lines + ["</details>"])
+
+
+def seed_history(repo, number, register):
+    """The review history of a PR whose last verdict predates it, from the
+    headings of its earlier full-reports comments."""
+    seen, history = set(), []
+    for c in get_all(f"repos/{repo}/issues/{number}/comments"):
+        m = LEGACY_REPORT.search(c["body"]) if c["user"]["login"] == ACTIONS_BOT else None
+        if m and m.group(1)[:7] not in seen:
+            seen.add(m.group(1)[:7])
+            history.append({"sha": m.group(1)[:7], "at": c["created_at"],
+                            "kind": "full" if not history else "review"})
+    return history
+
+
+def set_summary(repo, number, pr, section):
+    """Write the summary into the gate's section of the PR description,
+    adding the section below the author's text the first time. Returns False
+    if the description could not be changed."""
+    body = pr.get("body") or ""
+    block = f"{SUMMARY_START}\n{unlink(repo, section)}\n{SUMMARY_END}"
+    if SUMMARY_START in body and SUMMARY_END in body:
+        new = body[:body.index(SUMMARY_START)] + block + body[body.index(SUMMARY_END) + len(SUMMARY_END):]
+    else:
+        new = (body.rstrip() + "\n\n---\n\n" if body.strip() else "") + block
+    try:
+        api("PATCH", f"repos/{repo}/pulls/{number}", {"body": new})
+        return True
+    except Exception as e:
+        print(f"::warning::Could not write the summary into the PR description: {e}")
+        return False
+
+
+def summary_of(body):
+    """The gate's section of a PR description, or None."""
+    body = body or ""
+    if SUMMARY_START not in body or SUMMARY_END not in body:
+        return None
+    return body[body.index(SUMMARY_START) + len(SUMMARY_START):body.index(SUMMARY_END)].strip()
+
+
+def hide_outdated(repo, number, keep):
+    """Collapse the gate's earlier report comments as outdated: they stay on
+    the PR, one click away, but no longer fill its conversation."""
+    nodes = [c["node_id"] for c in get_all(f"repos/{repo}/issues/{number}/comments")
+             if c["user"]["login"] == ACTIONS_BOT and c["id"] not in keep
+             and MARKER not in c["body"] and OUTDATED.search(c["body"])]
+    hidden = 0
+    for k in range(0, len(nodes), 100):
+        try:
+            found = graphql("query($ids: [ID!]!) { nodes(ids: $ids) { ... on IssueComment { id isMinimized } } }",
+                            ids=nodes[k:k + 100])
+            for n in (found.get("data") or {}).get("nodes") or []:
+                if n and not n.get("isMinimized"):
+                    graphql("mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: OUTDATED})"
+                            " { minimizedComment { isMinimized } } }", id=n["id"])
+                    hidden += 1
+        except Exception as e:
+            print(f"::warning::Could not hide earlier reports as outdated: {e}")
+            return
+    if hidden:
+        print(f"Hid {hidden} earlier comment(s) as outdated.")
 
 
 def post_verdict():
@@ -787,6 +934,7 @@ def post_verdict():
         part = f.pop("part", None)
         if part and f["status"] == "open" and (results[part][1].get("previous") or {}).get(f["id"]) == "fixed":
             f["status"], f["fixed_in"] = "fixed", sha
+    resolved_now = [f["id"] for f in sorted(register, key=by_id) if f.get("fixed_in") == sha]
     # Follow-ups from earlier PRs that this PR fixes, kept across re-reviews:
     # a later check of one overrides an earlier one.
     fixes = set(prev.get("followups_fixed", [])) if prev else set()
@@ -802,6 +950,7 @@ def post_verdict():
                         + [v.get("last", {}).get(letter, 0) for v, _ in earlier], default=0)
             for letter in LETTERS.values()}
 
+    # Once a PR is sensitive it stays so, and categories are only added.
     sensitive = bool(prev and prev["sensitive"])
     triggers = list(prev["triggers"]) if prev else []
     categories = {c: list(t) for c, t in (prev or {}).get("categories", {}).items()}
@@ -830,6 +979,14 @@ def post_verdict():
         sensitive |= bool(v.get("sensitive")) or bool(hit)
         triggers += [t for t in v.get("sensitive_triggers", []) if t not in triggers]
 
+    # The full reports, headed with what this review did, so each one still
+    # reads as a line of history once a later review hides it.
+    raised_now = [f["id"] for i in found for f in found[i]]
+    kind = "Full review" if full else "Re-review"
+    files = planned.get("files")
+    did = (f"{kind} of `{sha[:7]}`" + (f" · {files} file{'s' if files != 1 else ''}" if files is not None else "")
+           + (f" in {n} parts" if n > 1 else "")
+           + f" · raised {ids_text(raised_now)}, resolved {ids_text(resolved_now)}")
     reports, chunk = [], []
     for i, (report, _, _) in results.items():
         text = part_body(i, n, report, ids[i], found[i])
@@ -838,16 +995,21 @@ def post_verdict():
             chunk = []
         chunk.append(text)
     reports.append(chunk)
-    part_link = {}
+    part_link, posted = {}, set()
     for k, texts in enumerate(reports, 1):
-        head = f"### Automated review of `{sha[:7]}`: full reports" + (f" ({k} of {len(reports)})"
-                                                                     if len(reports) > 1 else "")
-        link = comment(repo, number, "\n\n".join([head] + texts)[:MAX_COMMENT])["html_url"]
-        part_link.update({int(re.search(r"Part (\d+) of", t).group(1)): link for t in texts})
+        head = f"### {did}" + (f" (reports {k} of {len(reports)})" if len(reports) > 1 else "")
+        made = comment(repo, number, "\n\n".join([head] + texts + [REPORT_MARKER])[:MAX_COMMENT])
+        posted.add(made["id"])
+        part_link.update({int(re.search(r"Part (\d+) of", t).group(1)): made["html_url"] for t in texts})
     for i, new in found.items():
         for f in new:
             f["link"] = part_link[i]
         register += new
+
+    history = (prev or {}).get("history") or (seed_history(repo, number, register) if prev else [])
+    history = [h for h in history if h["sha"][:7] != sha[:7]] + [
+        {"sha": sha, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+         "kind": "full" if full else "re-review", "parts": n, "files": files}]
 
     blockers = [f for f in register if f["label"] == "blocking" and f["status"] == "open"]
     verdict = {"pr": number, "sha": sha, "blocking": len(blockers), "sensitive": sensitive,
@@ -856,24 +1018,27 @@ def post_verdict():
                "findings": [{k: f[k] for k in ("id", "check", "title", "where")} for f in blockers],
                "accepted": [f["id"] for f in register if f["status"] == "accepted"],
                "register": register, "last": last,
-               "followups_fixed": sorted(fixes, key=lambda k: (int(k.split()[0][1:]), k))}
+               "followups_fixed": sorted(fixes, key=lambda k: (int(k.split()[0][1:]), k)),
+               "history": history}
 
     pr = get(f"repos/{repo}/pulls/{number}")
     labels = {l["name"] for l in pr["labels"]}
     if action == "synchronize" and IN_REVIEW_LABEL in labels:
-        comment(repo, number, "**Review reset.** New commits were pushed after review started. "
-                              "Approvals have been dismissed and the gates are running again.")
-        remove_label(repo, number, IN_REVIEW_LABEL)
         remove_label(repo, number, OVERRIDE_LABEL)
 
-    still = {label: sum(1 for f in register if f["label"] == label and f["status"] == "open")
+    # The summary: a status line, then only what still needs someone, with
+    # everything settled folded away.
+    still = {label: sum(1 for f in register if f["label"] == label and f["status"] in ("open", "accepted"))
              for label in LETTERS}
-    run = (f"a re-review of the changes since `{prev['sha'][:7]}`" if not full else "a full review") \
-        + f" of `{sha[:7]}` in {n} part(s)"
-    summary = [f"## Automated review: {still['blocking']} blocking · {still['should-fix']} should fix "
-               f"· {questions(still['question'])}", "",
-               f"_This comment is updated by every review. The last was {run}; its "
-               f"[full reports]({part_link[1]})._"]
+    rest = f"{still['should-fix']} should fix · {questions(still['question'])}"
+    counts = (f"{len(blockers)} blocking to fix · {rest}" if blockers else f"nothing blocking · {rest}")
+    status = (f"**Blocked:** {counts}." if blockers else f"**Ready for a human reviewer:** {counts}.")
+    behind = pr["head"]["sha"] != sha
+    reviewed = (f"Reviewed `{sha[:7]}`" + (", and a newer commit is being reviewed" if behind
+                                          else ", the current head")
+                + f" · {len(history)} review{'s' if len(history) != 1 else ''} so far · "
+                  f"[latest full reports]({part_link[1]})")
+    summary = ["## Automated review", "", f"> {status}", f"> _{reviewed}_"]
     if sensitive:
         summary += ["", sensitive_section(verdict)]
     if fixes:
@@ -883,10 +1048,20 @@ def post_verdict():
                         f"They are ticked in the staging branch's {where} when this PR merges."]
     headings = {"blocking": "Blocking", "should-fix": "Should fix", "question": "Questions for the reviewer"}
     for label, heading in headings.items():
-        rows = sorted((f for f in register if f["label"] == label),
-                      key=lambda f: (f["status"] != "open", int(f["id"][1:])))
+        rows = sorted((f for f in register if f["label"] == label and f["status"] in ("open", "accepted")),
+                      key=lambda f: int(f["id"][1:]))
         if rows:
-            summary += ["", f"### {heading}", ""] + findings_table(repo, rows)
+            summary += ["", f"### {heading} ({len(rows)})", ""] + findings_table(repo, rows)
+    done = sorted((f for f in register if f["status"] == "fixed"), key=by_id)
+    if done:
+        k = {label: sum(1 for f in done if f["label"] == label) for label in LETTERS}
+        parts_text = ", ".join(t for t in (f"{k['blocking']} blocking" if k["blocking"] else "",
+                                           f"{k['should-fix']} should fix" if k["should-fix"] else "",
+                                           questions(k["question"]) if k["question"] else "") if t)
+        summary += ["", f"<details><summary>Resolved ({len(done)}): {parts_text}</summary>", "",
+                    *resolved_table(done), "", "</details>"]
+    summary += ["", f"<details><summary>Review history ({len(history)})</summary>", "",
+                *history_table(register, history), "", "</details>"]
     summary += ["", "<details><summary>How much each part of the last review read</summary>", "",
                 "The share of its changed lines each part opened, in the diff or the source file.", ""]
     for i, (_, v, out) in results.items():
@@ -899,28 +1074,49 @@ def post_verdict():
         skipped = ", ".join(str(s) for s in v.get("not_assessed") or [])
         summary.append(f"- Part {i}: {text}" + (f". Not assessed: {skipped}" if skipped else ""))
     summary += ["", "</details>"]
+    section = "\n".join(summary)
 
+    # The signed verdict stays in one comment, edited in place. The summary
+    # goes in the PR description, where it is the first thing on the page; if
+    # that cannot be written, the comment carries the whole summary instead.
+    in_description = set_summary(repo, number, pr, section)
     signed = {"verdict": verdict, "token": oidc_token(audience(verdict))}
-    body = "\n".join(summary) + f"\n\n_Reviewed commit `{sha[:7]}`._\n{MARKER}{json.dumps(signed)} -->"
+    shown = (f"**Automated review of `{sha[:7]}`:** {counts}. The summary is in the PR description."
+             if in_description else section)
+    body = shown + f"\n\n_Reviewed commit `{sha[:7]}`._\n{MARKER}{json.dumps(signed)} -->"
     if earlier:
         edit_comment(repo, earlier[-1][1], body)
+        keep = posted | {earlier[-1][1]}
     else:
-        comment(repo, number, body)
+        keep = posted | {comment(repo, number, body)["id"]}
+    hide_outdated(repo, number, keep)
 
+    # Labels change only where the result differs, so a re-review with the
+    # same outcome leaves them alone.
     if verdict["sensitive"]:
+        want = [SENSITIVE_LABEL] + [f"{SENSITIVE_LABEL}:{c}" for c in verdict["categories"]]
         for c in verdict["categories"]:
-            ensure_label(repo, f"{SENSITIVE_LABEL}:{c}", SENSITIVE_CATEGORIES[c])
-        add_labels(repo, number, [SENSITIVE_LABEL] + [f"{SENSITIVE_LABEL}:{c}" for c in verdict["categories"]])
-    else:
+            if f"{SENSITIVE_LABEL}:{c}" not in labels:
+                ensure_label(repo, f"{SENSITIVE_LABEL}:{c}", SENSITIVE_CATEGORIES[c])
+        if [l for l in want if l not in labels]:
+            add_labels(repo, number, [l for l in want if l not in labels])
+    elif SENSITIVE_LABEL in labels:
         remove_label(repo, number, SENSITIVE_LABEL)
 
-    if verdict["blocking"] == 0:
+    if verdict["blocking"] == 0 and IN_REVIEW_LABEL not in labels:
         add_labels(repo, number, [IN_REVIEW_LABEL])
+    elif verdict["blocking"] > 0 and IN_REVIEW_LABEL in labels:
+        remove_label(repo, number, IN_REVIEW_LABEL)
 
 
 def check_verdict():
     repo, number = os.environ["REPO"], int(os.environ["PR_NUMBER"])
     sha = os.environ["HEAD_SHA"]
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        section = summary_of(get(f"repos/{repo}/pulls/{number}").get("body"))
+        if section:
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+                out.write(section + "\n")
     found = find_verdict(repo, number, sha)
     if not found:
         fail([f"No automated review verdict for head commit {sha[:7]}."])
