@@ -12,7 +12,7 @@ workflows, `scripts/gate.py`, the rulesets and
 | **Fork** | `stroomworks/stroom`, the Stroomworks copy of upstream, where the work happens. |
 | **stroom-review** | This repo. It holds the gate's workflows, script, rulesets and review prompt. |
 | **Mirror branches** | `master` and the release branches (e.g. `7.13`) in the fork. `sync-upstream` keeps them identical to upstream every day, and only the bot may change them. |
-| **Staging branch** | `staging/<target>/gh-<issue>-<slug>`, e.g. `staging/master/gh-5092-pathways`, one per piece of work, created from the target mirror branch. Work PRs merge into it, and when the work is finished someone opens the PR from it to upstream. |
+| **Staging branch** | `staging/<target>/gh-<issue>-<slug>`, e.g. `staging/master/gh-5092-pathways`, one per piece of work, created from the target mirror branch. `sync-upstream` merges the target into it every night. Work PRs merge into it, and when the work is finished someone opens the PR from it to upstream. |
 | **Work branch** | Any branch an author works on and opens a PR from into a staging branch. There's no naming rule, and commits don't need to be signed. |
 | **Target** | The upstream branch a piece of work is aimed at: `master` or a release branch. It's part of the staging branch name, so the staging branch says which mirror branch it follows and where its final PR goes. |
 | **Slug** | The short name in the staging branch name, e.g. `quarantine-store`. |
@@ -25,14 +25,15 @@ workflows, `scripts/gate.py`, the rulesets and
 | **Contributor** | Anyone who opened, authored or committed any part of a PR. A contributor can't override that PR's blocking findings. |
 | **Reviewer** | Anyone with write access who approves a PR. One approval is needed, and GitHub stops the author and the last pusher from giving it. |
 | **Integrators** | The `@stroomworks/integrators` team. They're code owners of stroom-review itself. |
-| **stroomworks-bot** | The GitHub App that alone can create or delete staging branches and update mirror branches. |
+| **stroomworks-bot** | The GitHub App that alone can create or delete staging branches and update mirror branches. It can also merge into staging branches without a PR, which only the nightly sync does. |
 | **Automated reviewer** | The Claude review run in CI. It reports findings but never approves anything, because only human approvals count. |
 
 ## Workflows and gate steps
 
 | Term | Meaning |
 | --- | --- |
-| **start-work** | A workflow you start by hand. It syncs the target from upstream and creates the staging branch from it. |
+| **start-work** | A workflow you start by hand. It syncs the target from upstream and creates the staging branch from it. Its **sync nightly** option, on by default, puts the target in the branch name so `sync-upstream` keeps it up to date; turned off, the branch is named `staging/gh-<issue>-<slug>` and is never synced. |
+| **sync-upstream** | Runs every night. It syncs the mirror branches from upstream, then merges each one into the staging branches named after it (`staging/<target>/…`) with one merge commit. Staging branches with no target in their name are left alone. If a merge conflicts, it leaves the branch as it is and opens a `Staging sync conflict: 7.14 into the pathways (7.14) staging branch` issue in stroomworks/stroom, which closes itself after the next sync that succeeds. The issue is assigned to whoever ran `start-work` for the branch (each run is named after its branch), or, for older branches, to the authors of the open PRs into it. |
 | **review-gate** | The required workflow that runs on PRs into `staging/*`. The `staging-protection` ruleset pins it to a commit of stroom-review, so a PR can't change the gate that's checking it. |
 | **Mechanical check** | Gate step 1: checks for known-vulnerable or disallowed dependencies. |
 | **Plan** | Gate step 2: decides between a full review and a re-review, and splits the files into parts. |
@@ -63,7 +64,7 @@ workflows, `scripts/gate.py`, the rulesets and
 | **Override** | Someone who hasn't contributed to the PR adds the `ai-review:accepted` label after the verdict, then re-runs the failed job. The blockers it accepts stay accepted in later re-reviews. |
 | **Review reset** | New commits pushed while a PR is `in-review` dismiss approvals (GitHub shows this in the timeline) and remove the override label. `in-review` stays until the new review finds a blocker. |
 | **Follow-up** | A blocking or should-fix finding that was still open, or accepted, when its PR merged into a staging branch. It's named with its PR, like `#140 B1`. Questions and nits aren't carried over. |
-| **Follow-ups issue** | One issue per staging branch, `Follow-ups: <branch>`, written by the bot. It lists every follow-up as a checkbox. Reviews of later PRs into the branch check the open follow-ups in the files they change, and a follow-up is ticked when the PR that fixed it merges. Anyone can tick one by hand if it's dealt with another way, or untick it to reopen it. The issue closes when every box is ticked, so an open one means the epic still has loose ends before its upstream PR. |
+| **Follow-ups issue** | One issue per staging branch, titled like `Follow-ups: pathways (7.14) staging branch`, written by the bot. Titles use the branch's short name, because GitHub would read its `gh-<issue>` part as a reference to the upstream issue. It lists every follow-up as a checkbox. Reviews of later PRs into the branch check the open follow-ups in the files they change, and a follow-up is ticked when the PR that fixed it merges. Anyone can tick one by hand if it's dealt with another way, or untick it to reopen it. The issue closes when every box is ticked, so an open one means the epic still has loose ends before its upstream PR. |
 | **Coverage** | For each part, the share of changed lines the reviewer actually opened. |
 | **Not assessed** | The checks or files the reviewer didn't reach, left for a human to read. |
 | **Budget** | The reviewer's step limit. It stops reading after about 120 tool calls and writes its report. |
@@ -106,5 +107,5 @@ workflows, `scripts/gate.py`, the rulesets and
 | --- | --- |
 | **mirror** | Locks the mirror branches against creation, update, deletion and force-push. |
 | **staging-lifecycle** | Only the bot can create or delete `staging/**` branches. |
-| **staging-protection** | Merges into `staging/**` need a PR with 1 approval. New pushes dismiss earlier approvals, and the last push must be approved. All review threads must be resolved. PRs merge with a merge commit, so the author's commits are kept as they are on staging. Squashing, if any, happens when upstream merges the final PR, which is outside this process. It also requires the review-gate workflow and CodeQL. |
+| **staging-protection** | Merges into `staging/**` need a PR with 1 approval, except the bot's nightly sync from the mirror branch. New pushes dismiss earlier approvals, and the last push must be approved. All review threads must be resolved. PRs merge with a merge commit, so the author's commits are kept as they are on staging. Squashing, if any, happens when upstream merges the final PR, which is outside this process. It also requires the review-gate workflow and CodeQL. |
 | **stroom-review-main** | Changes to this repo need 2 approvals, including a code-owner review. |

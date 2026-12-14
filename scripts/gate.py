@@ -107,14 +107,16 @@ GATE_WORKFLOW = f"{REVIEW_REPO}/.github/workflows/review-gate.yml@"
 
 # --- GitHub API ------------------------------------------------------------
 
-def api(method, path, body=None):
+def api(method, path, body=None, token=None):
+    """A REST call with GITHUB_TOKEN, or with token if given."""
     url = path if path.startswith("http") else f"{API}/{path.lstrip('/')}"
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Accept", "application/vnd.github+json")
     req.add_header("X-GitHub-Api-Version", "2022-11-28")
-    if os.environ.get("GITHUB_TOKEN"):
-        req.add_header("Authorization", f"Bearer {os.environ['GITHUB_TOKEN']}")
+    token = token or os.environ.get("GITHUB_TOKEN")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
     if data is not None:
         req.add_header("Content-Type", "application/json")
     # GitHub's API fails now and then with a 5xx, or a 429 when calls come
@@ -328,6 +330,18 @@ def unlink(repo, text):
     return "".join(out + [plain(text[at:])])
 
 
+def branch_name(branch):
+    """A staging branch's short name for plain text, where code spans don't
+    work: issue and PR titles, and commit messages. The gh-<issue> part goes,
+    because GitHub reads it as a reference to issue <issue>, which in a fork
+    with no such issue is the upstream one. staging/7.14/gh-5092-pathways
+    becomes "pathways (7.14)"; staging/gh-5092-pathways becomes "pathways"."""
+    m = re.match(r"^staging/(?:([^/]+)/)?gh-\d+-(.+)$", branch)
+    if not m:
+        return BARE_REF.sub("", branch)
+    return m.group(2) + (f" ({m.group(1)})" if m.group(1) else "")
+
+
 def unlink_bare(text):
     """Claude's text with bare #N and GH-N references put in code spans, so
     GitHub does not link them. Only for text Claude wrote: the gate's own
@@ -436,7 +450,8 @@ def save_follow_ups(repo, branch, issue, items, prs):
     state = "open" if any(f["status"] == "open" for f in items) else "closed"
     if issue:
         return api("PATCH", f"repos/{repo}/issues/{issue['number']}", {"body": body, "state": state})[0]
-    issue = api("POST", f"repos/{repo}/issues", {"title": f"Follow-ups: {branch}", "body": body,
+    issue = api("POST", f"repos/{repo}/issues", {"title": f"Follow-ups: {branch_name(branch)} staging branch",
+                                                  "body": body,
                                                   "labels": [FOLLOW_UPS_LABEL]})[0]
     if state == "closed":
         issue = api("PATCH", f"repos/{repo}/issues/{issue['number']}", {"state": "closed"})[0]

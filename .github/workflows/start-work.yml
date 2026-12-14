@@ -1,7 +1,10 @@
 # Start a piece of work: sync the target branch from upstream and create the
 # protected staging branch from it, named staging/<target>/gh-<issue>-<slug>.
 # The target in the name says which mirror branch the work follows and where
-# its final PR goes.
+# its final PR goes, and sync-upstream merges that target into it every
+# night. Choose not to sync nightly and the branch is named
+# staging/gh-<issue>-<slug> instead, which the nightly sync leaves alone; the
+# name then no longer records the target, so note where its final PR goes.
 #
 # Run from the Actions tab of stroomworks/stroom-review.
 # Uses the stroomworks-bot GitHub App, which is the only actor allowed to
@@ -10,6 +13,13 @@
 # Pin every action below to a full commit SHA before use.
 
 name: start-work
+# The run is named after the staging branch it creates. The nightly sync
+# finds the run by this name to know who started the work, and assigns them
+# any sync conflict on the branch.
+run-name: >-
+  start-work: ${{ inputs.sync_nightly
+  && format('staging/{0}/gh-{1}-{2}', inputs.target, inputs.upstream_issue, inputs.slug)
+  || format('staging/gh-{0}-{1}', inputs.upstream_issue, inputs.slug) }}
 
 on:
   workflow_dispatch:
@@ -24,6 +34,11 @@ on:
         description: "Upstream branch the work targets (master, or a release branch such as 7.13)"
         required: true
         default: master
+      sync_nightly:
+        description: "Merge the target into the staging branch every night (puts the target in the branch name)"
+        type: boolean
+        required: true
+        default: true
 
 permissions:
   contents: read
@@ -37,13 +52,19 @@ jobs:
       ISSUE: ${{ inputs.upstream_issue }}
       SLUG: ${{ inputs.slug }}
       TARGET: ${{ inputs.target }}
+      SYNC: ${{ inputs.sync_nightly }}
     steps:
       - name: Validate inputs
         run: |
           [[ "$ISSUE" =~ ^[0-9]+$ ]] || { echo "::error::Issue must be a number"; exit 1; }
           [[ "$SLUG" =~ ^[a-z0-9][a-z0-9-]{1,40}$ ]] || { echo "::error::Bad slug"; exit 1; }
           [[ "$TARGET" =~ ^(master|[0-9]+\.[0-9]+)$ ]] || { echo "::error::Bad target"; exit 1; }
-          echo "BRANCH=staging/$TARGET/gh-$ISSUE-$SLUG" >> "$GITHUB_ENV"
+          if [ "$SYNC" = "true" ]; then
+            echo "BRANCH=staging/$TARGET/gh-$ISSUE-$SLUG" >> "$GITHUB_ENV"
+          else
+            # No target in the name, so the nightly sync leaves the branch alone.
+            echo "BRANCH=staging/gh-$ISSUE-$SLUG" >> "$GITHUB_ENV"
+          fi
 
       - name: Bot token
         id: app
@@ -67,4 +88,12 @@ jobs:
             echo
             echo "Open work PRs into \`$BRANCH\` from any branch. When the work is complete,"
             echo "open the PR from \`$BRANCH\` to \`$UPSTREAM:$TARGET\`."
+            echo
+            if [ "$SYNC" = "true" ]; then
+              echo "\`$TARGET\` is merged into it every night by \`sync-upstream\`."
+            else
+              echo "It is **not** synced nightly, and its name does not record the target:"
+              echo "its final PR goes to \`$UPSTREAM:$TARGET\`. Merge \`$TARGET\` into it by hand"
+              echo "through a work PR when it needs to catch up."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"

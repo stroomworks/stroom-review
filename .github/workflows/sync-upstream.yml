@@ -1,5 +1,13 @@
 # Keep the fork's mirror branches (master and release branches) identical to
 # the upstream repository. Only the bot may update them (the "mirror" ruleset).
+# Then merge each mirror branch into the staging branches that follow it,
+# staging/<target>/gh-<issue>-<slug>, as one merge commit by the bot. The bot
+# is on the "staging-protection" ruleset's bypass list for this. A merge that
+# conflicts is left for a person, with a "Staging sync conflict" issue in
+# stroomworks/stroom (see scripts/sync_staging.py).
+#
+# Uses the stroomworks-bot GitHub App, which needs Contents and Issues: read
+# and write on stroomworks/stroom.
 #
 # Pin every action below to a full commit SHA before use.
 
@@ -12,6 +20,7 @@ on:
 
 permissions:
   contents: read
+  actions: read   # to find who ran start-work for each staging branch
 
 jobs:
   sync:
@@ -37,3 +46,15 @@ jobs:
                 gh api -X POST repos/stroomworks/stroom/merge-upstream -f branch="$branch" \
                   || echo "::warning::Could not sync $branch"
               done
+
+      - name: Check out stroom-review (sync script)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Merge each mirror branch into the staging branches that follow it
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+          REVIEW_TOKEN: ${{ github.token }}   # reads this repo's start-work runs
+          REPO: stroomworks/stroom
+        run: python3 scripts/sync_staging.py
