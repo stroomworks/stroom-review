@@ -39,7 +39,7 @@ workflows, `scripts/gate.py`, the rulesets and
 | **Full review** | A PR's first review, covering every changed file. |
 | **Re-review** | A review after a later push. It covers only the author's changes since the last verdict and re-checks the findings that verdict left open. Upstream changes brought in by merging or rebasing onto staging are left out, because the gate compares the head with the last reviewed commit carried onto the current base. If that commit no longer applies cleanly, the gate reviews everything again but keeps the earlier findings. |
 | **Part** | A chunk of about 3,000 changed lines, each reviewed in its own Claude run, 3 at a time. Parts stay that size however large the PR is, so each can be read in full. A review that would need more than 100 parts stops, in case the PR is against the wrong base, unless the PR has the `ai-review:large` label. |
-| **Post verdict / report** | Gate step 4: combines the parts, posts the full reports and updates the summary comment. It also sets the `sensitive` and `in-review` labels. |
+| **Post verdict / report** | Gate step 4: combines the parts, posts the full reports, writes the summary into the PR description and updates the verdict comment. It hides earlier reports as outdated, and sets the `sensitive` and `in-review` labels, changing them only when the result changes. |
 | **follow-ups** | A workflow that runs every 15 minutes. For each PR merged into a staging branch, it adds the findings the PR left open to that branch's follow-ups issue, and ticks the follow-ups the PR fixed. |
 | **Check verdict** | Gate step 5: fails while blocking findings are unresolved and not overridden. Together with one approval, this is all a PR needs to merge. |
 
@@ -47,9 +47,10 @@ workflows, `scripts/gate.py`, the rulesets and
 
 | Term | Meaning |
 | --- | --- |
-| **Verdict** | The result of a review: the number of open blockers, whether the change is sensitive, and the register. It's stored in the summary comment. |
+| **Verdict** | The result of a review: the number of open blockers, whether the change is sensitive, and the register. It's stored in the verdict comment. |
 | **Signed verdict / OIDC token** | Each verdict carries a GitHub OIDC token whose audience is a hash of the verdict. Only verdicts issued to the pinned review-gate workflow are accepted, so a comment someone else posts can't fake a verdict. |
-| **Marker** | The hidden `<!-- review-gate:verdict ... -->` text in the summary comment that holds the signed verdict. |
+| **Marker** | The hidden `<!-- review-gate:verdict ... -->` text in the verdict comment that holds the signed verdict. |
+| **Summary** | The gate's section of the PR description, between `<!-- review-gate:summary -->` markers: a status line, the open findings, then folded sections for resolved findings, the review history and coverage. The `ai-verdict` job's page shows it too. If the description can't be written, the verdict comment carries the summary instead. |
 | **Summary comment** | The single PR comment that lists every finding with a PR-wide number. Each review edits it in place. |
 | **Full reports** | Each part's complete report, in separate comments. Each part is folded under a line listing its finding IDs, and each finding inside it is folded under its ID and title. |
 | **Register** | The PR-wide list of every finding and its status, carried from one review to the next. |
@@ -60,7 +61,7 @@ workflows, `scripts/gate.py`, the rulesets and
 | **Nit** | A trivial point. It isn't counted in the verdict. |
 | **Status** | `open`, `fixed in <sha>`, or `accepted`. Questions show `for the reviewer` instead of `open`. |
 | **Override** | Someone who hasn't contributed to the PR adds the `ai-review:accepted` label after the verdict, then re-runs the failed job. The blockers it accepts stay accepted in later re-reviews. |
-| **Review reset** | New commits pushed while a PR is `in-review` dismiss approvals and remove the `in-review` and override labels. |
+| **Review reset** | New commits pushed while a PR is `in-review` dismiss approvals (GitHub shows this in the timeline) and remove the override label. `in-review` stays until the new review finds a blocker. |
 | **Follow-up** | A blocking or should-fix finding that was still open, or accepted, when its PR merged into a staging branch. It's named with its PR, like `#140 B1`. Questions and nits aren't carried over. |
 | **Follow-ups issue** | One issue per staging branch, `Follow-ups: <branch>`, written by the bot. It lists every follow-up as a checkbox. Reviews of later PRs into the branch check the open follow-ups in the files they change, and a follow-up is ticked when the PR that fixed it merges. Anyone can tick one by hand if it's dealt with another way, or untick it to reopen it. The issue closes when every box is ticked, so an open one means the epic still has loose ends before its upstream PR. |
 | **Coverage** | For each part, the share of changed lines the reviewer actually opened. |
@@ -71,7 +72,7 @@ workflows, `scripts/gate.py`, the rulesets and
 
 | Term | Meaning |
 | --- | --- |
-| **Sensitive** | A change that touches one of the sensitive categories below. It gets the `sensitive` label and one `sensitive:<category>` label per category, so the reviewer knows where to look harder. The summary comment lists the triggers under each category. It needs no extra approval. Once a PR is sensitive, it stays sensitive, and categories are only ever added. |
+| **Sensitive** | A change that touches one of the sensitive categories below. It gets the `sensitive` label and one `sensitive:<category>` label per category, so the reviewer knows where to look harder. The summary lists the triggers under each category, folded. It needs no extra approval. Once a PR is sensitive, it stays sensitive, and categories are only ever added. |
 | **Sensitive triggers** | Short notes from Claude on what in the change hit each category. |
 | **File classes** | Each file is classed as Sensitive, Core, Tests, Mechanical or Docs, which decides how closely the reviewer reads it. Mechanical files are only sampled. |
 | **Intent** | What the upstream issue asks for, written from the issue rather than the PR description. |

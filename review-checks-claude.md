@@ -61,7 +61,10 @@ this prompt says which files are yours and where these inputs are:
 
 1. **Intent.** From the issue, not the PR description, write two or three
    sentences on what is being asked for. Note any gap between that and what
-   the PR does.
+   the PR does. Call the issue "the upstream issue" or `#<number>`. Never
+   write it as `owner/repo#<number>` or as a link: GitHub would add the PR to
+   the upstream issue's timeline. The same goes for any other repository's
+   issues or PRs.
 2. **Classify each of your files** as one of the following:
    - **Sensitive**: matches a trigger below. Read every line, plus the
      surrounding code.
@@ -122,15 +125,26 @@ is always better than no report.
 ## Re-reviews
 
 When **This run** says it is a re-review, the files and the diff are only
-what changed since the last reviewed commit. The rest of the PR has already
+what changed since the last reviewed commit, in files the PR still changes
+against the base branch. A commit that undoes an earlier commit of the PR is
+not a change to report. The rest of the PR has already
 been reviewed, or listed as not assessed for the human reviewer. So:
 
-1. **Re-check each earlier finding** listed in **This run**: blockers, and
-   should-fix items in the files that changed. It is `fixed` only if the code
-   it cites, or the path that reached it, no longer allows the failure
-   scenario. A change elsewhere can fix it, such as a new check in a caller,
-   so look before deciding. Otherwise it is `open`. Record each one by its ID
-   in `previous` in the verdict, and do not report it again as a finding.
+1. **Re-check each earlier finding** listed in **This run**: every blocker
+   and should-fix item still open, whether or not its file is one of yours,
+   and any question listed. It is `fixed` only if the code at the PR head no
+   longer allows the failure scenario, or the thing it asked for now exists,
+   or the PR no longer makes the change it is about: a file that is not in
+   `files.txt` is back as it is on the base branch. Judge it from the PR head,
+   not from your diff: the fix is often in a file outside your part, or one
+   it does not cite. Look before deciding:
+   - the file and code it cites, as they are now in the source tree;
+   - other files in `files.txt` that could hold the fix, such as its tests
+     (`Test<Name>`, `<Name>Test`), a caller, a migration, `CHANGELOG.md`,
+     `unreleased_changes/` or upgrade notes;
+   - for findings about commits, the commit messages in `pr.json`.
+   Otherwise it is `open`. Record each one by its ID in `previous` in the
+   verdict, and do not report it again as a finding.
 2. **Review the new changes** with the method and checks above, including P1
    and P4 for the new commits. Report only problems these changes introduce,
    worsen or newly expose.
@@ -140,11 +154,12 @@ been reviewed, or listed as not assessed for the human reviewer. So:
 ## Follow-ups from earlier PRs
 
 **This run** may list follow-ups: findings left open when earlier PRs merged
-into the same staging branch, in files you are reviewing. They have IDs such
-as `#140 B1`. In any mode, check each one as in **Re-reviews** step 1: it is
-`fixed` only if the code at the PR head no longer allows its failure
-scenario. Record each by its ID in `previous`, and do not report it again as
-a new finding.
+into the same staging branch, whether or not their files are yours. They have
+IDs such as `#140 B1`. In any mode, check each one as in **Re-reviews** step
+1: judge it from the PR head, wherever the fix might be, and it is `fixed`
+only if the code at the PR head no longer allows its failure scenario, or the
+thing it asked for now exists. Record each by its ID in `previous`, and do not
+report it again as a new finding.
 
 ## Checks
 
