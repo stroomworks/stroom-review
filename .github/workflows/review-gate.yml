@@ -207,8 +207,9 @@ jobs:
 
   # 4. Combine the parts: post their full reports, write the summary into
   #    the gate's section of the PR description, update the one comment that
-  #    holds the signed verdict, hide earlier reports as outdated, and label
-  #    the PR in-review if nothing is blocking.
+  #    holds the signed verdict, hide earlier reports as outdated (except those
+  #    an open finding links to), and label the PR in-review if nothing is
+  #    blocking.
   ai-report:
     needs: [ai-plan, ai-review]
     if: ${{ !cancelled() && needs.ai-plan.result == 'success' }}

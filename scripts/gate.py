@@ -907,9 +907,19 @@ def where_link(repo, f):
     return f"[`{path.rsplit('/', 1)[-1]}{':' + line if line else ''}`]({url})"
 
 
+def reload_link(url):
+    """A link from the summary to a comment on the same PR, made to load the
+    page again. A link that only changes the #fragment highlights the comment
+    but does not scroll to it; a page load does."""
+    if not url or "#" not in url:
+        return url
+    page, fragment = url.split("#", 1)
+    return f"{page}{'&' if '?' in page else '?'}from=summary#{fragment}"
+
+
 def report_link(f):
     label = f"`{f['sha'][:7]}`" + (f" · part {f['report_part']}" if f.get("report_part") else "")
-    return f"[{label}]({f['link']})" if f.get("link") else label
+    return f"[{label}]({reload_link(f['link'])})" if f.get("link") else label
 
 
 def cell(text):
@@ -928,7 +938,7 @@ def findings_table(repo, rows):
 def resolved_table(rows):
     out = ["| ID | Finding | Resolved |", "| --- | --- | --- |"]
     for f in rows:
-        how = (f"answered by a [reply]({f['answered_by']})" if f.get("answered_by") else "answered by a reply"
+        how = (f"answered by a [reply]({reload_link(f['answered_by'])})" if f.get("answered_by") else "answered by a reply"
                ) if f["status"] == "answered" else f"fixed in `{f.get('fixed_in', '')[:7]}`"
         out.append(f"| **{f['id']}** | ~~{cell(f['title'])}~~ | {how} |")
     return out
@@ -1033,27 +1043,41 @@ def summary_of(body):
     return body[body.index(SUMMARY_START) + len(SUMMARY_START):body.index(SUMMARY_END)].strip()
 
 
+def linked_comments(register):
+    """The report comments that the summary's open findings link to."""
+    return {int(m.group(1)) for f in register if f["status"] in ("open", "accepted")
+            for m in [re.search(r"#issuecomment-(\d+)", f.get("link") or "")] if m}
+
+
 def hide_outdated(repo, number, keep):
     """Collapse the gate's earlier report comments as outdated: they stay on
-    the PR, one click away, but no longer fill its conversation."""
-    nodes = [c["node_id"] for c in get_all(f"repos/{repo}/issues/{number}/comments")
-             if c["user"]["login"] == ACTIONS_BOT and c["id"] not in keep
-             and MARKER not in c["body"] and OUTDATED.search(c["body"])]
-    hidden = 0
+    the PR, one click away, but no longer fill its conversation. Comments in
+    keep are shown, and shown again if an earlier review hid them, because a
+    link to a hidden comment does not open it."""
+    reports = {c["node_id"]: c["id"] in keep for c in get_all(f"repos/{repo}/issues/{number}/comments")
+               if c["user"]["login"] == ACTIONS_BOT and MARKER not in c["body"] and OUTDATED.search(c["body"])}
+    nodes = list(reports)
+    hidden = shown = 0
     for k in range(0, len(nodes), 100):
         try:
             found = graphql("query($ids: [ID!]!) { nodes(ids: $ids) { ... on IssueComment { id isMinimized } } }",
                             ids=nodes[k:k + 100])
             for n in (found.get("data") or {}).get("nodes") or []:
-                if n and not n.get("isMinimized"):
+                if n and not reports.get(n["id"]) and not n.get("isMinimized"):
                     graphql("mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: OUTDATED})"
                             " { minimizedComment { isMinimized } } }", id=n["id"])
                     hidden += 1
+                elif n and reports.get(n["id"]) and n.get("isMinimized"):
+                    graphql("mutation($id: ID!) { unminimizeComment(input: {subjectId: $id})"
+                            " { unminimizedComment { isMinimized } } }", id=n["id"])
+                    shown += 1
         except Exception as e:
             print(f"::warning::Could not hide earlier reports as outdated: {e}")
             return
     if hidden:
         print(f"Hid {hidden} earlier comment(s) as outdated.")
+    if shown:
+        print(f"Showed {shown} earlier report(s) again: open findings link to them.")
 
 
 def post_verdict():
@@ -1191,7 +1215,7 @@ def post_verdict():
     reviewed = (f"Reviewed `{sha[:7]}`" + (", and a newer commit is being reviewed" if behind
                                           else ", the current head")
                 + f" · {len(history)} review{'s' if len(history) != 1 else ''} so far · "
-                  f"[latest full reports]({part_link[1]})")
+                  f"[latest full reports]({reload_link(part_link[1])})")
     summary = ["## Automated review", "", f"> {status}", f"> _{reviewed}_"]
     if sensitive:
         summary += ["", sensitive_section(verdict)]
@@ -1243,7 +1267,8 @@ def post_verdict():
         keep = posted | {earlier[-1][1]}
     else:
         keep = posted | {comment(repo, number, body)["id"]}
-    hide_outdated(repo, number, keep)
+    # Reports that open findings link to stay visible, so the links work.
+    hide_outdated(repo, number, keep | linked_comments(register))
 
     # Labels change only where the result differs, so a re-review with the
     # same outcome leaves them alone.
