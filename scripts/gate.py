@@ -43,6 +43,7 @@ the pinned review-gate workflow in stroom-review are accepted.
 """
 import hashlib
 import html
+import io
 import json
 import os
 import re
@@ -148,7 +149,13 @@ def api(method, path, body=None, token=None):
                 return (json.loads(raw) if raw else None), resp.headers
         except urllib.error.HTTPError as e:
             if e.code not in retry or last:
-                raise
+                # Put GitHub's reason in the message, so a traceback says why
+                # (a 403 names the missing permission), and keep the body
+                # readable for a caller that reads it.
+                body = e.read()
+                detail = body.decode(errors="replace").strip()[:300]
+                raise urllib.error.HTTPError(e.url, e.code, f"{e.msg}: {detail}" if detail else e.msg,
+                                             e.headers, io.BytesIO(body)) from None
             wait = min(int(e.headers.get("Retry-After") or 0) or 2 ** (attempt + 1), 60)
             reason = f"HTTP {e.code}"
         except urllib.error.URLError as e:

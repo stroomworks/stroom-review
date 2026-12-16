@@ -8,8 +8,10 @@
 # The review gate reads the same issue, so the review of a later PR into the
 # branch checks the open follow-ups in the files it changes.
 #
-# Uses the stroomworks-bot GitHub App, which needs Issues: read and write on
-# stroomworks/stroom. Pin every action below to a full commit SHA before use.
+# Uses the stroomworks-bot GitHub App, which needs Issues: read and write and
+# Pull requests: read and write on stroomworks/stroom: labelling a PR with an
+# app token needs the latter. Pin every action below to a full commit SHA
+# before use.
 
 name: follow-ups
 
