@@ -16,6 +16,14 @@ Subcommands:
                  add the findings it left open to that branch's follow-ups
                  issue, and tick the ones it fixed.
 
+Replies: the author (or anyone with write access) can answer a finding
+without changing code, in a PR comment whose line starts with its ID, such as
+"B1: ...". Every review shows the replies to each open finding to Claude, who
+checks what they claim against the code and may resolve the finding as
+answered. To have a reply read without a push, use "Re-run all jobs" on
+the review-gate run: a review run again at the head the last verdict was for
+only re-checks the open findings.
+
 Follow-ups: blocking and should-fix findings still open or accepted when a
 PR merges go into one issue per staging branch. Questions are for the PR's
 reviewer and are not carried over. Every later review of a PR into that
@@ -98,6 +106,13 @@ FOLLOW_UPS_MARKER = "<!-- review-gate:follow-ups "
 FOLLOW_UPS_COLOR = "fbca04"
 # The bot that writes follow-ups issues. Issues by anyone else are ignored.
 BOT_LOGIN = os.environ.get("BOT_LOGIN", "stroomworks-bot[bot]")
+# A reply to a finding: a line that starts with the finding's ID, optionally
+# bold, then a colon or a dash. Quoted lines (">") are not replies.
+REPLY = re.compile(r"^[ \t]*(?:\*\*|__)?([BSQ]\d+)(?:\*\*|__)?[ \t]*[:\-\u2013\u2014]", re.M)
+# Who may reply: the PR's author, or anyone the repository lists as an owner,
+# member or collaborator. Replies from bots and other people are ignored.
+REPLIERS = {"OWNER", "MEMBER", "COLLABORATOR"}
+REPLY_CHARS = 4000   # each reply is cut to this length
 TICK = re.compile(r"^- \[([ xX])\] \*\*#(\d+) · ([BSQ]\d+)\*\*", re.M)
 JSON_BLOCK = r"```json\s*(\{.*?\})\s*```"
 LETTERS = {"blocking": "B", "should-fix": "S", "question": "Q"}
@@ -524,13 +539,14 @@ def split(files):
     return parts or [[]]
 
 
-def previous_review(repo, number, head):
-    """The latest verdict on an earlier commit of this PR, with every finding
-    so far and its status. Open blockers become accepted if that verdict was
+def previous_review(repo, number):
+    """The latest verdict on this PR, with every finding so far and its
+    status. It may be for the current head, when the review is run again
+    without a push. Open blockers become accepted if that verdict was
     overridden. None means there is no earlier review."""
     found = None
     for verdict, at, _ in verdicts(repo, number):
-        if verdict["sha"] != head and "findings" in verdict:
+        if "findings" in verdict:
             found = (verdict, at)
     if not found:
         return None
@@ -550,9 +566,52 @@ def previous_review(repo, number, head):
             "history": verdict.get("history")}
 
 
-def run_section(i, n, part, prev, full, recheck, review, total_files, followups=()):
+def reply_parts(text):
+    """(finding ID, reply text) for each finding a comment answers. A comment
+    can answer several: each answer runs from its ID to the next one."""
+    hits = list(REPLY.finditer(text or ""))
+    return [(m.group(1), text[m.start():hits[k + 1].start() if k + 1 < len(hits) else len(text)].strip())
+            for k, m in enumerate(hits)]
+
+
+def may_reply(c, author):
+    user = c.get("user") or {}
+    if user.get("type") == "Bot" or user.get("login", "").endswith("[bot]"):
+        return False
+    return user.get("login") == author or c.get("author_association") in REPLIERS
+
+
+def replies(repo, number, author, ids):
+    """Replies to the findings in ids, oldest first, from the PR's comments,
+    its review comments and its reviews: {id: [{by, at, url, text}]}."""
+    comments = (get_all(f"repos/{repo}/issues/{number}/comments")
+                + get_all(f"repos/{repo}/pulls/{number}/comments")
+                + [dict(r, updated_at=r.get("submitted_at")) for r in get_all(f"repos/{repo}/pulls/{number}/reviews")])
+    found = {}
+    for c in comments:
+        if not may_reply(c, author) or not c.get("updated_at"):
+            continue
+        for fid, text in reply_parts(c.get("body")):
+            if fid in ids:
+                found.setdefault(fid, []).append({
+                    "by": c["user"]["login"], "at": c["updated_at"], "url": c.get("html_url"),
+                    "text": text[:REPLY_CHARS] + (" [cut short]" if len(text) > REPLY_CHARS else "")})
+    for fid in found:
+        found[fid].sort(key=lambda r: r["at"])
+    return found
+
+
+def run_section(i, n, part, prev, full, recheck, review, total_files, followups=(), answers=None,
+                again=False):
     """The end of the prompt for part i: what to review and where it is."""
-    if not full:
+    answers = answers or {}
+    if again:
+        mode = (f"Re-check of the open findings at `{prev['sha'][:7]}`, the last reviewed commit, "
+                "which is still the PR head. Nothing has changed since that review, so there is no diff "
+                "and no new finding to look for: the review was run again because of replies to "
+                "earlier findings. Follow **Re-reviews** step 1 and **Replies to findings** above for "
+                "each finding listed below.")
+    elif not full:
         mode = (f"Re-review of the changes since `{prev['sha'][:7]}`, the last reviewed commit, "
                 f"part {i} of {n}. The diff leaves out what came from the base branch, and files "
                 "the PR no longer changes. "
@@ -574,13 +633,16 @@ def run_section(i, n, part, prev, full, recheck, review, total_files, followups=
           f"- Every file the PR changes, with its changed lines: {review}/files.txt",
           f"- The diff of your files: {review}/part-{i}.patch",
           f"- Upstream issue: {review}/issue.json",
+          f"- Replies to earlier findings: {review}/replies.json",
           "- Source tree at PR head: the current working directory"]
-    if full:
+    if full and not again:
         s += ["", "You own checks P1 and P4 for the whole PR: use pr.json, files.txt and the issue."
               if i == 1 else "Skip checks P1 and P4: part 1 covers them for the whole PR."]
     if recheck:
         s += ["", "**Earlier findings to re-check:**", ""]
         s += [f"- `{f['id']}` · {f['label']} · {f['check']} · {f['title']} · `{f['where']}`"
+              + (f" · {len(answers[f['id']])} repl{'y' if len(answers[f['id']]) == 1 else 'ies'} in replies.json"
+                 if answers.get(f["id"]) else "")
               for f in recheck]
     if followups:
         s += ["", "**Follow-ups from earlier PRs into this staging branch:**", ""]
@@ -611,10 +673,13 @@ def plan():
     head, base = os.environ["HEAD_SHA"], os.environ["BASE_SHA"]
     review = Path(os.environ["REVIEW_DIR"])
 
-    prev = previous_review(repo, number, head)
-    old = carried(prev["sha"], base, head) if prev else None
-    full = old is None
-    rng = [f"{base}...{head}"] if full else [old, head]
+    prev = previous_review(repo, number)
+    # The same head as the last review: the review was run again by hand,
+    # usually after replies, so only the open findings are re-checked.
+    again = bool(prev) and prev["sha"] == head
+    old = carried(prev["sha"], base, head) if prev and not again else None
+    full = old is None and not again
+    rng = [f"{base}...{head}"] if full else [old or head, head]
     all_files = changed(f"{base}...{head}")
     # A re-review covers only files the PR still changes against the base. A
     # file put back as it is on the base, by a revert for example, is no
@@ -623,6 +688,11 @@ def plan():
     touched = {p for p, _ in changed(*rng)}
     parts = split([f for f in changed(*rng) if f[0] in in_pr])
     size_check(repo, number, parts)
+    # Replies to open findings.
+    author = (json.loads((review / "pr.json").read_text()).get("author") or {}).get("login")
+    open_ids = {f["id"] for f in prev["register"] if f["status"] == "open"} if prev else set()
+    answers = replies(repo, number, author, open_ids) if open_ids else {}
+    (review / "replies.json").write_text(json.dumps(answers, indent=1))
     (review / "files.txt").write_text("".join(f"{p}\t{n}\n" for p, n in all_files))
 
     # Every open blocker and should-fix finding is re-checked on every run, not
@@ -633,9 +703,11 @@ def plan():
     recheck = {i: [] for i in range(1, len(parts) + 1)}
     # Open questions are re-checked when this run's commits touch their file,
     # so one about a change the PR has since undone can be resolved.
+    # Any open finding with a reply is re-checked too, and on a run again at
+    # the same head every open finding is.
     for f in prev["register"] if prev else []:
         path = f["where"].split(":")[0]
-        if f["status"] == "open" and (f["label"] in ("blocking", "should-fix")
+        if f["status"] == "open" and (again or f["id"] in answers or f["label"] in ("blocking", "should-fix")
                                       or (f["label"] == "question" and path in touched)):
             f["part"] = part_of.get(path) or min(recheck, key=lambda i: (len(recheck[i]), i))
             recheck[f["part"]].append(f)
@@ -645,7 +717,7 @@ def plan():
     # or else by the part with the fewest checks so far.
     followups = {i: [] for i in recheck}
     issue = None
-    if os.environ.get("BASE_REF", "").startswith("staging/"):
+    if os.environ.get("BASE_REF", "").startswith("staging/") and not again:
         issue, items, _ = follow_ups_issue(repo, os.environ["BASE_REF"])
         for f in items:
             if f["status"] == "open":
@@ -659,19 +731,23 @@ def plan():
         diff = git("diff", "--no-color", "--no-renames", *rng, "--", *paths) if paths else ""
         (review / f"part-{i}.patch").write_text(diff)
         (review / f"part-{i}.md").write_text(
-            run_section(i, len(parts), part, prev, full, recheck[i], review, len(all_files), followups[i]))
+            run_section(i, len(parts), part, prev, full, recheck[i], review, len(all_files), followups[i],
+                        answers, again))
     (review / "plan.json").write_text(json.dumps({
-        "parts": len(parts), "previous": prev, "full": full,
+        "parts": len(parts), "previous": prev, "full": full, "again": again,
         "files": sum(len(part) for part in parts),
         "followups": {f["key"]: i for i, fs in followups.items() for f in fs},
         "followups_issue": issue["html_url"] if issue else None}))
 
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         out.write(f"parts={json.dumps(list(range(1, len(parts) + 1)))}\n")
-    kind = (f"re-review since {prev['sha'][:7]}" if not full
+    kind = ("re-check of the open findings after replies" if again
+            else f"re-review since {prev['sha'][:7]}" if not full
             else f"full review (since {prev['sha'][:7]} does not apply cleanly)" if prev else "full review")
     print(f"{kind}: {len(parts)} part(s): " + ", ".join(
         f"{len(p)} files/{sum(k for _, k in p)} lines" for p in parts))
+    if answers:
+        print("Replies to " + ", ".join(sorted(answers, key=lambda k: ("BSQ".index(k[0]), int(k[1:])))))
     checks = sum(len(fs) for fs in followups.values())
     if checks:
         print(f"Checking {checks} follow-up(s) from earlier PRs: {issue['html_url']}")
@@ -850,9 +926,11 @@ def findings_table(repo, rows):
 
 
 def resolved_table(rows):
-    out = ["| ID | Finding | Resolved in |", "| --- | --- | --- |"]
+    out = ["| ID | Finding | Resolved |", "| --- | --- | --- |"]
     for f in rows:
-        out.append(f"| **{f['id']}** | ~~{cell(f['title'])}~~ | `{f.get('fixed_in', '')[:7]}` |")
+        how = (f"answered by a [reply]({f['answered_by']})" if f.get("answered_by") else "answered by a reply"
+               ) if f["status"] == "answered" else f"fixed in `{f.get('fixed_in', '')[:7]}`"
+        out.append(f"| **{f['id']}** | ~~{cell(f['title'])}~~ | {how} |")
     return out
 
 
@@ -881,9 +959,16 @@ def history_table(register, history):
     out = ["| Commit | When (UTC) | Kind | Raised | Resolved |", "| --- | --- | --- | --- | --- |"]
     for h in reversed(history):
         short = h["sha"][:7]
-        raised = [f["id"] for f in sorted(register, key=by_id) if f["sha"][:7] == short]
-        resolved = [f["id"] for f in sorted(register, key=by_id) if f.get("fixed_in", "")[:7] == short]
-        out.append(f"| `{short}` | {when_text(h.get('at'))} | {h.get('kind', '')} "
+        # A re-check after replies reviews the same commit as the review
+        # before it, so it raises nothing, and findings answered by replies
+        # belong to the review that answered them.
+        again = h.get("kind") == "replies"
+        raised = [] if again else [f["id"] for f in sorted(register, key=by_id) if f["sha"][:7] == short]
+        resolved = [f["id"] for f in sorted(register, key=by_id)
+                    if (f.get("answered_at") == h.get("at") if f["status"] == "answered"
+                        else not again and f.get("fixed_in", "")[:7] == short)]
+        kind = "after replies" if again else h.get("kind", "")
+        out.append(f"| `{short}` | {when_text(h.get('at'))} | {kind} "
                    f"| {ids_text(raised)} | {ids_text(resolved)} |")
     return out
 
@@ -979,6 +1064,9 @@ def post_verdict():
 
     planned = json.loads((review / "plan.json").read_text())
     prev, n, full = planned["previous"], planned["parts"], planned.get("full", not planned["previous"])
+    again = planned.get("again", False)
+    answers = json.loads((review / "replies.json").read_text()) if (review / "replies.json").exists() else {}
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     results = {i: part_result(review / "results", i) for i in range(1, n + 1)}
     missing = [str(i) for i, r in results.items() if r is None]
     if missing:
@@ -990,9 +1078,15 @@ def post_verdict():
     register = prev["register"] if prev else []
     for f in register:
         part = f.pop("part", None)
-        if part and f["status"] == "open" and (results[part][1].get("previous") or {}).get(f["id"]) == "fixed":
+        state = (results[part][1].get("previous") or {}).get(f["id"]) if part and f["status"] == "open" else None
+        if state == "fixed":
             f["status"], f["fixed_in"] = "fixed", sha
-    resolved_now = [f["id"] for f in sorted(register, key=by_id) if f.get("fixed_in") == sha]
+        elif state == "answered" and answers.get(f["id"]):
+            # Only a finding that has a reply can be answered.
+            f["status"], f["answered_at"], f["answered_in"] = "answered", now, sha
+            f["answered_by"] = answers[f["id"]][-1].get("url")
+    resolved_now = [f["id"] for f in sorted(register, key=by_id)
+                    if f.get("fixed_in") == sha and f["status"] == "fixed" or f.get("answered_at") == now]
     # Follow-ups from earlier PRs that this PR fixes, kept across re-reviews:
     # a later check of one overrides an earlier one.
     fixes = set(prev.get("followups_fixed", [])) if prev else set()
@@ -1040,7 +1134,7 @@ def post_verdict():
     # The full reports, headed with what this review did, so each one still
     # reads as a line of history once a later review hides it.
     raised_now = [f["id"] for i in found for f in found[i]]
-    kind = "Full review" if full else "Re-review"
+    kind = "Re-check after replies" if again else "Full review" if full else "Re-review"
     files = planned.get("files")
     did = (f"{kind} of `{sha[:7]}`" + (f" · {files} file{'s' if files != 1 else ''}" if files is not None else "")
            + (f" in {n} parts" if n > 1 else "")
@@ -1065,9 +1159,11 @@ def post_verdict():
         register += new
 
     history = (prev or {}).get("history") or (seed_history(repo, number, register) if prev else [])
-    history = [h for h in history if h["sha"][:7] != sha[:7]] + [
-        {"sha": sha, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-         "kind": "full" if full else "re-review", "parts": n, "files": files}]
+    # A re-check after replies is added to the history of the same commit; any
+    # other review of a commit already listed replaces it.
+    history = [h for h in history if again or h["sha"][:7] != sha[:7]] + [
+        {"sha": sha, "at": now, "kind": "replies" if again else "full" if full else "re-review",
+         "parts": n, "files": files}]
 
     blockers = [f for f in register if f["label"] == "blocking" and f["status"] == "open"]
     verdict = {"pr": number, "sha": sha, "blocking": len(blockers), "sensitive": sensitive,
@@ -1081,7 +1177,7 @@ def post_verdict():
 
     pr = get(f"repos/{repo}/pulls/{number}")
     labels = {l["name"] for l in pr["labels"]}
-    if action == "synchronize" and IN_REVIEW_LABEL in labels:
+    if action == "synchronize" and IN_REVIEW_LABEL in labels and not again:
         remove_label(repo, number, OVERRIDE_LABEL)
 
     # The summary: a status line, then only what still needs someone, with
@@ -1110,7 +1206,7 @@ def post_verdict():
                       key=lambda f: int(f["id"][1:]))
         if rows:
             summary += ["", f"### {heading} ({len(rows)})", ""] + findings_table(repo, rows)
-    done = sorted((f for f in register if f["status"] == "fixed"), key=by_id)
+    done = sorted((f for f in register if f["status"] in ("fixed", "answered")), key=by_id)
     if done:
         k = {label: sum(1 for f in done if f["label"] == label) for label in LETTERS}
         parts_text = ", ".join(t for t in (f"{k['blocking']} blocking" if k["blocking"] else "",

@@ -55,6 +55,10 @@ jobs:
   #    everything again and still re-checks the earlier findings.
   #    Either way it also checks every open follow-up that earlier PRs into
   #    the same staging branch left (see follow-ups.yml).
+  #    Replies to open findings ("B1: ...") from the author or anyone with
+  #    write access go to Claude with each finding. A run again at the head
+  #    the last verdict was for ("Re-run all jobs" after a reply) has no diff
+  #    and only re-checks the open findings.
   ai-plan:
     # This file is also an ordinary workflow here, where there is nothing to gate.
     if: github.event_name == 'pull_request' && github.repository != 'stroomworks/stroom-review'
