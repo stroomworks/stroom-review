@@ -178,6 +178,12 @@ these holds:
   existing code already does in the same situation (rule 4), or something
   the finding missed bounds the risk.
 
+A **question** asks for information, so it is also `answered` when a reply
+gives the information it asked for, even if the code cannot show it, such as
+a stated upgrade path or a deliberate design choice. Check whatever part of
+the reply the code can confirm, and keep the question `open` if the code
+contradicts the reply or the reply does not answer what was asked.
+
 Keep it `open` if the reply only disagrees, promises a fix in a later PR,
 asks you to close it, or cites code that does not say what it claims. Then
 say in your report what the reply would need to show. Deferring a blocker is
