@@ -20,12 +20,9 @@ Replies: the author (or anyone with write access) can answer a finding
 without changing code, in a PR comment whose line starts with its ID, such as
 "B1: ...". Every review shows the replies to each open finding to Claude, who
 checks what they claim against the code and may resolve the finding as
-answered. To have a reply read without a push, run the review again at the
-same head: it then only re-checks the open findings. Use "Re-run all jobs"
-on the review-gate run, or close and reopen the PR. Reopening always starts
-a new run with the current gate. A re-run may run the gate as it was when
-the run first started, so for a run from before replies existed, whose gate
-would do a full review instead, close and reopen the PR.
+answered. To have a reply read without a push, use "Re-run all jobs" on
+the review-gate run: a review run again at the head the last verdict was for
+only re-checks the open findings.
 
 Follow-ups: blocking and should-fix findings still open or accepted when a
 PR merges go into one issue per staging branch. Questions are for the PR's
