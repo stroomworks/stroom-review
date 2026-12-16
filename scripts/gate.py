@@ -907,9 +907,19 @@ def where_link(repo, f):
     return f"[`{path.rsplit('/', 1)[-1]}{':' + line if line else ''}`]({url})"
 
 
+def reload_link(url):
+    """A link from the summary to a comment on the same PR, made to load the
+    page again. A link that only changes the #fragment highlights the comment
+    but does not scroll to it; a page load does."""
+    if not url or "#" not in url:
+        return url
+    page, fragment = url.split("#", 1)
+    return f"{page}{'&' if '?' in page else '?'}from=summary#{fragment}"
+
+
 def report_link(f):
     label = f"`{f['sha'][:7]}`" + (f" · part {f['report_part']}" if f.get("report_part") else "")
-    return f"[{label}]({f['link']})" if f.get("link") else label
+    return f"[{label}]({reload_link(f['link'])})" if f.get("link") else label
 
 
 def cell(text):
@@ -928,7 +938,7 @@ def findings_table(repo, rows):
 def resolved_table(rows):
     out = ["| ID | Finding | Resolved |", "| --- | --- | --- |"]
     for f in rows:
-        how = (f"answered by a [reply]({f['answered_by']})" if f.get("answered_by") else "answered by a reply"
+        how = (f"answered by a [reply]({reload_link(f['answered_by'])})" if f.get("answered_by") else "answered by a reply"
                ) if f["status"] == "answered" else f"fixed in `{f.get('fixed_in', '')[:7]}`"
         out.append(f"| **{f['id']}** | ~~{cell(f['title'])}~~ | {how} |")
     return out
@@ -1205,7 +1215,7 @@ def post_verdict():
     reviewed = (f"Reviewed `{sha[:7]}`" + (", and a newer commit is being reviewed" if behind
                                           else ", the current head")
                 + f" · {len(history)} review{'s' if len(history) != 1 else ''} so far · "
-                  f"[latest full reports]({part_link[1]})")
+                  f"[latest full reports]({reload_link(part_link[1])})")
     summary = ["## Automated review", "", f"> {status}", f"> _{reviewed}_"]
     if sensitive:
         summary += ["", sensitive_section(verdict)]
